@@ -868,6 +868,7 @@ First
 FixedParallelExecutorState
 FixedParallelState
 FixedParamState
+Fitness
 FlagMode
 Float
 FlushPosition
@@ -879,9 +880,6 @@ ForBothState
 ForEachState
 ForFiveState
 ForFourState
-ForPortionOfClause
-ForPortionOfExpr
-ForPortionOfState
 ForThreeState
 ForeignAsyncConfigureWait_function
 ForeignAsyncNotify_function
@@ -1315,8 +1313,6 @@ IndexDeleteCounts
 IndexDeletePrefetchState
 IndexDoCheckCallback
 IndexElem
-IndexFetchHeapData
-IndexFetchTableData
 IndexInfo
 IndexList
 IndexOnlyScan
@@ -1328,6 +1324,7 @@ IndexRuntimeKeyInfo
 IndexScan
 IndexScanDesc
 IndexScanDescData
+IndexScanHeapData
 IndexScanInstrumentation
 IndexScanState
 IndexStateFlagsAction
@@ -4170,6 +4167,7 @@ postprocess_result_function
 pqbool
 pqsigfunc
 pqsigfunc_legacy
+preprocess_subquery_phvs_context
 printQueryOpt
 printTableContent
 printTableFooter
@@ -4360,6 +4358,7 @@ timeout_params
 timerCA
 tlist_vinfo
 toast_compress_header
+toast_external_data
 tokenize_error_callback_arg
 transferMode
 transfer_thread_arg
@@ -4416,6 +4415,7 @@ vacuumingOptions
 validate_string_relopt
 varatt_expanded
 varatt_external_oid
+varatt_external_oid8
 varatt_indirect
 varattrib_1b
 varattrib_1b_e
