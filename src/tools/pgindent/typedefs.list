@@ -30,8 +30,6 @@ AddForeignUpdateTargets_function
 AddrInfo
 AffixNode
 AffixNodeData
-AfterTriggerBatchCallback
-AfterTriggerCallbackItem
 AfterTriggerEvent
 AfterTriggerEventChunk
 AfterTriggerEventData
@@ -2501,8 +2499,6 @@ RIX
 RI_CompareHashEntry
 RI_CompareKey
 RI_ConstraintInfo
-RI_FastPathEntry
-RI_FastPathKey
 RI_FastPathState
 RI_QueryHashEntry
 RI_QueryKey
@@ -3593,6 +3589,7 @@ array_unnest_fctx
 assign_collations_context
 astreamer
 astreamer_archive_context
+astreamer_decompression_state
 astreamer_extractor
 astreamer_gzip_decompressor
 astreamer_gzip_writer
@@ -4357,7 +4354,6 @@ timeout_handler_proc
 timeout_params
 timerCA
 tlist_vinfo
-toast_compress_header
 toast_external_data
 tokenize_error_callback_arg
 transferMode
