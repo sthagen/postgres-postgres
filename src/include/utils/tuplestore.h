@@ -66,7 +66,7 @@ extern void tuplestore_copy_read_pointer(Tuplestorestate *state,
 
 extern void tuplestore_trim(Tuplestorestate *state);
 
-extern void tuplestore_get_stats(Tuplestorestate *state, char **max_storage_type,
+extern void tuplestore_get_stats(Tuplestorestate *state, bool *used_disk,
 								 int64 *max_space);
 
 extern bool tuplestore_in_memory(Tuplestorestate *state);
@@ -81,6 +81,10 @@ extern bool tuplestore_advance(Tuplestorestate *state, bool forward);
 
 extern bool tuplestore_skiptuples(Tuplestorestate *state,
 								  int64 ntuples, bool forward);
+
+extern int64 tuplestore_tell(Tuplestorestate *state);
+
+extern bool tuplestore_seek(Tuplestorestate *state, int64 row);
 
 extern int64 tuplestore_tuple_count(Tuplestorestate *state);
 

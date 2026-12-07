@@ -33,7 +33,7 @@
  *		uint16			number of positions that follow
  *		WordEntryPos[]	positions
  *
- * The positions for each lexeme must be sorted.
+ * The positions for each lexeme must be nonzero, sorted, and unique.
  *
  * Note that while the WordEntry items must be sorted per tsCompareString(),
  * the per-lexeme data storage could be in some other order, ie the series
@@ -76,7 +76,7 @@ typedef struct
 typedef struct
 {
 	uint16		npos;
-	WordEntryPos pos[1];
+	pg_attribute_strict_flex_array(3) WordEntryPos pos[1];
 } WordEntryPosVector1;
 
 #define MAXNUMPOS	(256)		/* semi-arbitrary limit on npos */
@@ -117,7 +117,7 @@ typedef TSVectorData *TSVector;
 #define ARRPTR(tsv)	( (tsv)->entries )
 
 /* pointer to start of a tsvector's lexeme storage */
-#define STRPTR(tsv)	( (char *) &(tsv)->entries[(tsv)->size] )
+#define STRPTR(tsv)	( unconstify(char *, (const char *) &(tsv)->entries[(tsv)->size]) )
 
 /* pointer to WordEntryPosVector for a WordEntry */
 #define _POSVECPTR(tsv,we) ((WordEntryPosVector *) \

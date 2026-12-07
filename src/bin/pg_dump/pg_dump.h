@@ -364,6 +364,8 @@ typedef struct _tableInfo
 	char	   *attalign;		/* attribute align, used by binary_upgrade */
 	bool	   *attislocal;		/* true if attr has local definition */
 	char	  **attoptions;		/* per-attribute options */
+	uint64	   *attversion;		/* per-attribute row-type version (or 0);
+								 * restored only in binary-upgrade mode */
 	Oid		   *attcollation;	/* per-attribute collation selection */
 	char	   *attcompression; /* per-attribute compression method */
 	char	  **attfdwoptions;	/* per-attribute fdw options */
@@ -640,7 +642,7 @@ typedef struct _loInfo
 	DumpableAcl dacl;
 	const char *rolname;
 	int			numlos;
-	Oid			looids[FLEXIBLE_ARRAY_MEMBER];
+	pg_attribute_counted_by(numlos) Oid looids[FLEXIBLE_ARRAY_MEMBER];
 } LoInfo;
 
 /*
@@ -728,6 +730,7 @@ typedef struct _SubscriptionInfo
 	char	   *subpublications;
 	char	   *suborigin;
 	char	   *suboriginremotelsn;
+	char	   *subconflictlogdest;
 } SubscriptionInfo;
 
 /*

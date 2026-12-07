@@ -304,17 +304,17 @@ pg_get_replication_slots(PG_FUNCTION_ARGS)
 		i = 0;
 		values[i++] = NameGetDatum(&slot_contents.data.name);
 
-		if (slot_contents.data.database == InvalidOid)
+		if (SlotIsPhysical(&slot_contents))
 			nulls[i++] = true;
 		else
 			values[i++] = NameGetDatum(&slot_contents.data.plugin);
 
-		if (slot_contents.data.database == InvalidOid)
+		if (SlotIsPhysical(&slot_contents))
 			values[i++] = CStringGetTextDatum("physical");
 		else
 			values[i++] = CStringGetTextDatum("logical");
 
-		if (slot_contents.data.database == InvalidOid)
+		if (SlotIsPhysical(&slot_contents))
 			nulls[i++] = true;
 		else
 			values[i++] = ObjectIdGetDatum(slot_contents.data.database);
@@ -639,7 +639,7 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 {
 	Name		src_name = PG_GETARG_NAME(0);
 	Name		dst_name = PG_GETARG_NAME(1);
-	ReplicationSlot *src = NULL;
+	ReplicationSlot *src;
 	ReplicationSlot first_slot_contents;
 	ReplicationSlot second_slot_contents;
 	XLogRecPtr	src_restart_lsn;
@@ -662,6 +662,13 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 	else
 		CheckSlotRequirements(false);
 
+	/* Cannot copy a replication slot to itself */
+	if (strcmp(NameStr(*src_name), NameStr(*dst_name)) == 0)
+		ereport(ERROR,
+				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				errmsg("cannot copy replication slot \"%s\" to itself",
+					   NameStr(*src_name)));
+
 	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
 
 	/*
@@ -675,27 +682,19 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 	 * managed to create the new slot, we advance the new slot's restart_lsn
 	 * to the source slot's updated restart_lsn the second time we lock it.
 	 */
-	for (int i = 0; i < max_replication_slots + max_repack_replication_slots; i++)
-	{
-		ReplicationSlot *s = &ReplicationSlotCtl->replication_slots[i];
-
-		if (s->in_use && strcmp(NameStr(s->data.name), NameStr(*src_name)) == 0)
-		{
-			/* Copy the slot contents while holding spinlock */
-			SpinLockAcquire(&s->mutex);
-			first_slot_contents = *s;
-			SpinLockRelease(&s->mutex);
-			src = s;
-			break;
-		}
-	}
-
-	LWLockRelease(ReplicationSlotControlLock);
+	src = SearchNamedReplicationSlot(NameStr(*src_name), false);
 
 	if (src == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
 				 errmsg("replication slot \"%s\" does not exist", NameStr(*src_name))));
+
+	/* Copy the slot contents while holding spinlock */
+	SpinLockAcquire(&src->mutex);
+	first_slot_contents = *src;
+	SpinLockRelease(&src->mutex);
+
+	LWLockRelease(ReplicationSlotControlLock);
 
 	src_islogical = SlotIsLogical(&first_slot_contents);
 	src_restart_lsn = first_slot_contents.data.restart_lsn;
@@ -707,9 +706,9 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 src_islogical ?
-				 errmsg("cannot copy physical replication slot \"%s\" as a logical replication slot",
-						NameStr(*src_name)) :
 				 errmsg("cannot copy logical replication slot \"%s\" as a physical replication slot",
+						NameStr(*src_name)) :
+				 errmsg("cannot copy physical replication slot \"%s\" as a logical replication slot",
 						NameStr(*src_name))));
 
 	/* Copying non-reserved slot doesn't make sense */
@@ -802,15 +801,18 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 
 		/*
 		 * Check if the source slot still exists and is valid. We regard it as
-		 * invalid if the type of replication slot or name has been changed,
-		 * or the restart_lsn either is invalid or has gone backward. (The
-		 * restart_lsn could go backwards if the source slot is dropped and
-		 * copied from an older slot during installation.)
+		 * invalid if the slot has been dropped, the type of replication slot
+		 * or name has been changed, or the restart_lsn either is invalid or
+		 * has gone backward. (The restart_lsn could go backwards if the
+		 * source slot is dropped and copied from an older slot during
+		 * installation.)
 		 *
-		 * Since erroring out will release and drop the destination slot we
-		 * don't need to release it here.
+		 * Since erroring out will release the destination slot (and drop it
+		 * unless it is a persistent physical slot), we don't need to release
+		 * it here.
 		 */
-		if (copy_restart_lsn < src_restart_lsn ||
+		if (!second_slot_contents.in_use ||
+			copy_restart_lsn < src_restart_lsn ||
 			src_islogical != copy_islogical ||
 			strcmp(copy_name, NameStr(*src_name)) != 0)
 			ereport(ERROR,

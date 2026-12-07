@@ -933,6 +933,14 @@ FROM v AS v1(x1), v AS v2(x2);
       NaN |      NaN |                NaN
 (16 rows)
 
+SELECT log('0.5'::numeric, 'inf');
+    log    
+-----------
+ -Infinity
+(1 row)
+
+SELECT log('1'::numeric, 'inf');
+ERROR:  cannot take logarithm using base one
 SELECT log('0'::numeric, '10');
 ERROR:  cannot take logarithm of zero
 SELECT log('10'::numeric, '0');
@@ -2068,6 +2076,30 @@ FROM v;
  131071 |  1.235e+131071
 (22 rows)
 
+-- Rounding the significand must preserve normalised scientific notation.
+WITH v(val, fmt) AS
+  (VALUES (99::numeric, '9EEEE'),
+          (-99, '9EEEE'),
+          (9.994, '9.99EEEE'),
+          (9.995, '9.99EEEE'),
+          (-9.994, '9.99EEEE'),
+          (-9.995, '9.99EEEE'),
+          (0, '9.99EEEE'),
+          (1, '9.99EEEE'))
+SELECT val, fmt, to_char(val, fmt)
+FROM v;
+  val   |   fmt    |  to_char  
+--------+----------+-----------
+     99 | 9EEEE    |  1e+02
+    -99 | 9EEEE    | -1e+02
+  9.994 | 9.99EEEE |  9.99e+00
+  9.995 | 9.99EEEE |  1.00e+01
+ -9.994 | 9.99EEEE | -9.99e+00
+ -9.995 | 9.99EEEE | -1.00e+01
+      0 | 9.99EEEE |  0.00e+00
+      1 | 9.99EEEE |  1.00e+00
+(8 rows)
+
 WITH v(val) AS
   (VALUES('0'::numeric),('-4.2'),('4.2e9'),('1.2e-5'),('inf'),('-inf'),('nan'))
 SELECT val,
@@ -2114,6 +2146,12 @@ SELECT to_char('100'::numeric, 'FM999.');
  to_char 
 ---------
  100
+(1 row)
+
+SELECT to_char('100'::numeric, 'FM999.SG "items"');
+  to_char   
+------------
+ 100+ items
 (1 row)
 
 SELECT to_char('100'::numeric, 'FM999');
@@ -3492,7 +3530,7 @@ ERROR:  cannot take logarithm of zero
 select log(12.34, 0.0);
 ERROR:  cannot take logarithm of zero
 select log(1.0, 12.34);
-ERROR:  division by zero
+ERROR:  cannot take logarithm using base one
 -- some random tests
 select log(1.23e-89, 6.4689e45);
                                               log                                               

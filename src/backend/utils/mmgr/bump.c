@@ -769,7 +769,7 @@ BumpCheck(MemoryContext context)
 	BumpContext *bump = (BumpContext *) context;
 	const char *name = context->name;
 	dlist_iter	iter;
-	Size		total_allocated = 0;
+	Size		total_allocated PG_USED_FOR_ASSERTS_ONLY = 0;
 
 	/* walk all blocks in this context */
 	dlist_foreach(iter, &bump->blocks)
@@ -822,6 +822,10 @@ BumpCheck(MemoryContext context)
 			/* chunks have both block and context pointers, so check both */
 			if (chunkblock != block)
 				elog(WARNING, "problem in Bump %s: bogus block link in block %p, chunk %p",
+					 name, block, chunk);
+
+			if (!sentinel_ok(MemoryChunkGetPointer(chunk), chunk->requested_size))
+				elog(WARNING, "problem in Bump %s: detected write past chunk end in block %p, chunk %p",
 					 name, block, chunk);
 		}
 

@@ -4404,7 +4404,7 @@ wait_until_connected(PGconn *conn)
 		 * On every iteration of the connection sequence, let's check if the
 		 * user has requested a cancellation.
 		 */
-		if (cancel_pressed)
+		if (CancelRequested)
 			break;
 
 		/*
@@ -4416,7 +4416,7 @@ wait_until_connected(PGconn *conn)
 			break;
 
 		/*
-		 * If the user sends SIGINT between the cancel_pressed check, and
+		 * If the user sends SIGINT between the CancelRequested check, and
 		 * polling of the socket, it will not be recognized. Instead, we will
 		 * just wait until the next step in the connection sequence or
 		 * forever, which might require users to send SIGTERM or SIGQUIT.
@@ -4427,7 +4427,7 @@ wait_until_connected(PGconn *conn)
 		 * The self-pipe trick requires a bit of code to setup. pselect(2) and
 		 * ppoll(2) are not on all the platforms we support. The simplest
 		 * solution happens to just be adding a timeout, so let's wait for 1
-		 * second and check cancel_pressed again.
+		 * second and check CancelRequested again.
 		 */
 		end_time = PQgetCurrentTimeUSec() + 1000000;
 		rc = PQsocketPoll(sock, forRead, !forRead, end_time);
@@ -4585,7 +4585,6 @@ SyncVariables(void)
 	char		vbuf[32];
 	const char *server_version;
 	char	   *service_name;
-	char	   *service_file;
 
 	/* get stuff from connection */
 	pset.encoding = PQclientEncoding(pset.db);
@@ -4604,11 +4603,6 @@ SyncVariables(void)
 	SetVariable(pset.vars, "SERVICE", service_name);
 	if (service_name)
 		pg_free(service_name);
-
-	service_file = get_conninfo_value("servicefile");
-	SetVariable(pset.vars, "SERVICEFILE", service_file);
-	if (service_file)
-		pg_free(service_file);
 
 	/* this bit should match connection_warnings(): */
 	/* Try to get full text form of version, might include "devel" etc */
@@ -4639,7 +4633,6 @@ UnsyncVariables(void)
 {
 	SetVariable(pset.vars, "DBNAME", NULL);
 	SetVariable(pset.vars, "SERVICE", NULL);
-	SetVariable(pset.vars, "SERVICEFILE", NULL);
 	SetVariable(pset.vars, "USER", NULL);
 	SetVariable(pset.vars, "HOST", NULL);
 	SetVariable(pset.vars, "PORT", NULL);
@@ -6094,7 +6087,7 @@ do_watch(PQExpBuffer query_buf, double sleep, int iter, int min_rows)
 			long		s = Min(i, 1000L);
 
 			pg_usleep(s * 1000L);
-			if (cancel_pressed)
+			if (CancelRequested)
 			{
 				done = true;
 				break;
@@ -6104,7 +6097,7 @@ do_watch(PQExpBuffer query_buf, double sleep, int iter, int min_rows)
 #else
 		/* sigwait() will handle SIGINT. */
 		sigprocmask(SIG_BLOCK, &sigint, NULL);
-		if (cancel_pressed)
+		if (CancelRequested)
 			done = true;
 
 		/* Wait for SIGINT, SIGCHLD or SIGALRM. */
@@ -6220,7 +6213,7 @@ lookup_object_oid(EditableObjectType obj_type, const char *desc,
 			 * query to retrieve the function's OID using a cast to regproc or
 			 * regprocedure (as appropriate).
 			 */
-			printfPQExpBuffer(query, "/* %s */\n", _("Get function's OID"));
+			addQueryComment(query, "Get function's OID");
 			appendPQExpBufferStr(query, "SELECT ");
 			appendStringLiteralConn(query, desc, pset.db);
 			appendPQExpBuffer(query, "::pg_catalog.%s::pg_catalog.oid",
@@ -6234,7 +6227,7 @@ lookup_object_oid(EditableObjectType obj_type, const char *desc,
 			 * this code doesn't check if the relation is actually a view.
 			 * We'll detect that in get_create_object_cmd().
 			 */
-			printfPQExpBuffer(query, "/* %s */\n", _("Get view's OID"));
+			addQueryComment(query, "Get view's OID");
 			appendPQExpBufferStr(query, "SELECT ");
 			appendStringLiteralConn(query, desc, pset.db);
 			appendPQExpBufferStr(query, "::pg_catalog.regclass::pg_catalog.oid");
@@ -6276,7 +6269,7 @@ get_create_object_cmd(EditableObjectType obj_type, Oid oid,
 	switch (obj_type)
 	{
 		case EditableFunction:
-			printfPQExpBuffer(query, "/* %s */\n", _("Get function's definition"));
+			addQueryComment(query, "Get function's definition");
 			appendPQExpBuffer(query,
 							  "SELECT pg_catalog.pg_get_functiondef(%u)",
 							  oid);
@@ -6295,7 +6288,7 @@ get_create_object_cmd(EditableObjectType obj_type, Oid oid,
 			 * and so need to be retrieved separately.  Materialized views may
 			 * have arbitrary storage parameter reloptions.
 			 */
-			printfPQExpBuffer(query, "/* %s */\n", _("Get view's definition and details"));
+			addQueryComment(query, "Get view's definition and details");
 			appendPQExpBuffer(query,
 							  "SELECT nspname, relname, relkind, "
 							  "pg_catalog.pg_get_viewdef(c.oid, true), "

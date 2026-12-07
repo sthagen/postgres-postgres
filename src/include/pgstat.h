@@ -252,6 +252,9 @@ typedef struct PgStat_TableXactStatus
 	PgStat_Counter tuples_inserted; /* tuples inserted in (sub)xact */
 	PgStat_Counter tuples_updated;	/* tuples updated in (sub)xact */
 	PgStat_Counter tuples_deleted;	/* tuples deleted in (sub)xact */
+	PgStat_Counter tuples_hot_updated;	/* tuples HOT updated in (sub)xact */
+	PgStat_Counter tuples_newpage_updated;	/* tuples updated to a new page in
+											 * (sub)xact */
 	bool		truncdropped;	/* relation truncated/dropped in this
 								 * (sub)xact */
 	/* tuples i/u/d prior to truncate/drop */
@@ -937,7 +940,7 @@ extern void AtPrepare_PgStat(void);
 extern void PostPrepare_PgStat(void);
 struct xl_xact_stats_item;
 extern int	pgstat_get_transactional_drops(bool isCommit, struct xl_xact_stats_item **items);
-extern void pgstat_execute_transactional_drops(int ndrops, struct xl_xact_stats_item *items, bool is_redo);
+extern void pgstat_execute_transactional_drops(int ndrops, struct xl_xact_stats_item *items);
 
 
 /*

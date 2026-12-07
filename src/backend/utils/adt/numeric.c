@@ -848,6 +848,28 @@ numeric_is_inf(Numeric num)
 }
 
 /*
+ * get_numeric_nan() -
+ *
+ * Produce a numeric NaN value
+ */
+Numeric
+get_numeric_nan(void)
+{
+	return make_result(&const_nan);
+}
+
+/*
+ * get_numeric_infinity() -
+ *
+ * Produce a numeric +Infinity value
+ */
+Numeric
+get_numeric_infinity(void)
+{
+	return make_result(&const_pinf);
+}
+
+/*
  * numeric_is_integral() -
  *
  *	Is Numeric value integral?
@@ -3885,8 +3907,18 @@ numeric_log(PG_FUNCTION_ARGS)
 			PG_RETURN_NUMERIC(make_result(&const_zero));
 		}
 		Assert(NUMERIC_IS_PINF(num2));
-		/* log(finite-positive, Inf) is Inf */
-		PG_RETURN_NUMERIC(make_result(&const_pinf));
+
+		/*
+		 * For a finite-positive base, log(base, Inf) = Inf / ln(base), so the
+		 * sign depends on whether base is more or less than 1.  If base = 1,
+		 * fall through and let log_var report the error.
+		 */
+		init_var_from_num(num1, &arg1);
+		sign1 = cmp_var(&arg1, &const_one);
+		if (sign1 < 0)
+			PG_RETURN_NUMERIC(make_result(&const_ninf));
+		if (sign1 > 0)
+			PG_RETURN_NUMERIC(make_result(&const_pinf));
 	}
 
 	/*
@@ -6347,24 +6379,26 @@ int2_sum(PG_FUNCTION_ARGS)
 	int64		oldsum;
 	int64		newval;
 
+	if (PG_ARGISNULL(1))
+	{
+		/* NULL value being aggregated, so return state unchanged */
+		PG_RETURN_ARG(0);
+	}
+
 	if (PG_ARGISNULL(0))
 	{
-		/* No non-null input seen so far... */
-		if (PG_ARGISNULL(1))
-			PG_RETURN_NULL();	/* still no non-null */
 		/* This is the first non-null input. */
-		newval = (int64) PG_GETARG_INT16(1);
-		PG_RETURN_INT64(newval);
+		PG_RETURN_INT64((int64) PG_GETARG_INT16(1));
 	}
 
 	oldsum = PG_GETARG_INT64(0);
 
-	/* Leave sum unchanged if new input is null. */
-	if (PG_ARGISNULL(1))
-		PG_RETURN_INT64(oldsum);
-
 	/* OK to do the addition. */
-	newval = oldsum + (int64) PG_GETARG_INT16(1);
+	if (unlikely(pg_add_s64_overflow(oldsum, (int64) PG_GETARG_INT16(1),
+									 &newval)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("bigint out of range")));
 
 	PG_RETURN_INT64(newval);
 }
@@ -6375,24 +6409,26 @@ int4_sum(PG_FUNCTION_ARGS)
 	int64		oldsum;
 	int64		newval;
 
+	if (PG_ARGISNULL(1))
+	{
+		/* NULL value being aggregated, so return state unchanged */
+		PG_RETURN_ARG(0);
+	}
+
 	if (PG_ARGISNULL(0))
 	{
-		/* No non-null input seen so far... */
-		if (PG_ARGISNULL(1))
-			PG_RETURN_NULL();	/* still no non-null */
 		/* This is the first non-null input. */
-		newval = (int64) PG_GETARG_INT32(1);
-		PG_RETURN_INT64(newval);
+		PG_RETURN_INT64((int64) PG_GETARG_INT32(1));
 	}
 
 	oldsum = PG_GETARG_INT64(0);
 
-	/* Leave sum unchanged if new input is null. */
-	if (PG_ARGISNULL(1))
-		PG_RETURN_INT64(oldsum);
-
 	/* OK to do the addition. */
-	newval = oldsum + (int64) PG_GETARG_INT32(1);
+	if (unlikely(pg_add_s64_overflow(oldsum, (int64) PG_GETARG_INT32(1),
+									 &newval)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("bigint out of range")));
 
 	PG_RETURN_INT64(newval);
 }
@@ -6413,12 +6449,6 @@ int8_sum(PG_FUNCTION_ARGS)
 		/* This is the first non-null input. */
 		PG_RETURN_NUMERIC(int64_to_numeric(PG_GETARG_INT64(1)));
 	}
-
-	/*
-	 * Note that we cannot special-case the aggregate case here, as we do for
-	 * int2_sum and int4_sum: numeric is of variable size, so we cannot modify
-	 * our first parameter in-place.
-	 */
 
 	oldsum = PG_GETARG_NUMERIC(0);
 
@@ -6454,6 +6484,7 @@ int2_avg_accum(PG_FUNCTION_ARGS)
 	ArrayType  *transarray;
 	int16		newval = PG_GETARG_INT16(1);
 	Int8TransTypeData *transdata;
+	int64		newsum;
 
 	/*
 	 * If we're invoked as an aggregate, we can cheat and modify our first
@@ -6470,8 +6501,14 @@ int2_avg_accum(PG_FUNCTION_ARGS)
 		elog(ERROR, "expected 2-element int8 array");
 
 	transdata = (Int8TransTypeData *) ARR_DATA_PTR(transarray);
+
+	if (unlikely(pg_add_s64_overflow(transdata->sum, (int64) newval, &newsum)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("bigint out of range")));
+
 	transdata->count++;
-	transdata->sum += newval;
+	transdata->sum = newsum;
 
 	PG_RETURN_ARRAYTYPE_P(transarray);
 }
@@ -6482,6 +6519,7 @@ int4_avg_accum(PG_FUNCTION_ARGS)
 	ArrayType  *transarray;
 	int32		newval = PG_GETARG_INT32(1);
 	Int8TransTypeData *transdata;
+	int64		newsum;
 
 	/*
 	 * If we're invoked as an aggregate, we can cheat and modify our first
@@ -6498,8 +6536,14 @@ int4_avg_accum(PG_FUNCTION_ARGS)
 		elog(ERROR, "expected 2-element int8 array");
 
 	transdata = (Int8TransTypeData *) ARR_DATA_PTR(transarray);
+
+	if (unlikely(pg_add_s64_overflow(transdata->sum, (int64) newval, &newsum)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("bigint out of range")));
+
 	transdata->count++;
-	transdata->sum += newval;
+	transdata->sum = newsum;
 
 	PG_RETURN_ARRAYTYPE_P(transarray);
 }
@@ -6511,6 +6555,7 @@ int4_avg_combine(PG_FUNCTION_ARGS)
 	ArrayType  *transarray2;
 	Int8TransTypeData *state1;
 	Int8TransTypeData *state2;
+	int64		newsum;
 
 	if (!AggCheckCallContext(fcinfo, NULL))
 		elog(ERROR, "aggregate function called in non-aggregate context");
@@ -6529,8 +6574,13 @@ int4_avg_combine(PG_FUNCTION_ARGS)
 	state1 = (Int8TransTypeData *) ARR_DATA_PTR(transarray1);
 	state2 = (Int8TransTypeData *) ARR_DATA_PTR(transarray2);
 
+	if (unlikely(pg_add_s64_overflow(state1->sum, state2->sum, &newsum)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("bigint out of range")));
+
 	state1->count += state2->count;
-	state1->sum += state2->sum;
+	state1->sum = newsum;
 
 	PG_RETURN_ARRAYTYPE_P(transarray1);
 }
@@ -7486,6 +7536,22 @@ get_str_from_var_sci(const NumericVar *var, int rscale)
 
 	power_ten_int(exponent, &tmp_var);
 	div_var(var, &tmp_var, &tmp_var, rscale, true, true);
+
+	/*
+	 * Rounding can increase the significand from, say, 9.999 to 10.00,
+	 * breaking our intended formatting.  If that has happened, increase the
+	 * exponent and recompute the significand.  (This is a rare edge case, so
+	 * it doesn't seem worth working harder.)
+	 */
+	if (tmp_var.ndigits > 0 &&
+		(tmp_var.weight > 0 ||
+		 (tmp_var.weight == 0 && tmp_var.digits[0] >= 10)))
+	{
+		exponent++;
+		power_ten_int(exponent, &tmp_var);
+		div_var(var, &tmp_var, &tmp_var, rscale, true, true);
+	}
+
 	sig_out = get_str_from_var(&tmp_var);
 
 	free_var(&tmp_var);
@@ -10812,6 +10878,16 @@ log_var(const NumericVar *base, const NumericVar *num, NumericVar *result)
 	int			ln_base_rscale;
 	int			ln_num_rscale;
 
+	/*
+	 * ln_var will throw a suitable error for most invalid-input cases, but we
+	 * need a special case for base == 1, else we'd report "division by zero"
+	 * which is a bit confusing.
+	 */
+	if (cmp_var(base, &const_one) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_ARGUMENT_FOR_LOG),
+				 errmsg("cannot take logarithm using base one")));
+
 	init_var(&ln_base);
 	init_var(&ln_num);
 
@@ -11909,8 +11985,6 @@ static void
 accum_sum_add(NumericSumAccum *accum, const NumericVar *val)
 {
 	int32	   *accum_digits;
-	int			i,
-				val_i;
 	int			val_ndigits;
 	NumericDigit *val_digits;
 
@@ -11940,12 +12014,9 @@ accum_sum_add(NumericSumAccum *accum, const NumericVar *val)
 	val_ndigits = val->ndigits;
 	val_digits = val->digits;
 
-	i = accum->weight - val->weight;
-	for (val_i = 0; val_i < val_ndigits; val_i++)
-	{
-		accum_digits[i] += (int32) val_digits[val_i];
-		i++;
-	}
+	accum_digits += accum->weight - val->weight;
+	for (int i = 0; i < val_ndigits; i++)
+		accum_digits[i] += (int32) val_digits[i];
 
 	accum->num_uncarried++;
 }

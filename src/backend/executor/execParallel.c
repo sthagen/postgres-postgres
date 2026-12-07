@@ -31,11 +31,13 @@
 #include "executor/nodeBitmapIndexscan.h"
 #include "executor/nodeCustom.h"
 #include "executor/nodeForeignscan.h"
+#include "executor/nodeFunctionscan.h"
 #include "executor/nodeHash.h"
 #include "executor/nodeHashjoin.h"
 #include "executor/nodeIncrementalSort.h"
 #include "executor/nodeIndexonlyscan.h"
 #include "executor/nodeIndexscan.h"
+#include "executor/nodeMaterial.h"
 #include "executor/nodeMemoize.h"
 #include "executor/nodeSeqscan.h"
 #include "executor/nodeSort.h"
@@ -103,7 +105,7 @@ struct SharedExecutorInstrumentation
 	int			instrument_offset;
 	int			num_workers;
 	int			num_plan_nodes;
-	int			plan_node_id[FLEXIBLE_ARRAY_MEMBER];
+	pg_attribute_counted_by(num_plan_nodes) int plan_node_id[FLEXIBLE_ARRAY_MEMBER];
 
 	/*
 	 * Array of num_plan_nodes * num_workers NodeInstrumentation objects
@@ -337,6 +339,14 @@ ExecParallelEstimate(PlanState *planstate, ExecParallelEstimateContext *e)
 		case T_MemoizeState:
 			/* even when not parallel-aware, for EXPLAIN ANALYZE */
 			ExecMemoizeEstimate((MemoizeState *) planstate, e->pcxt);
+			break;
+		case T_MaterialState:
+			/* even when not parallel-aware, for EXPLAIN ANALYZE */
+			ExecMaterialEstimate((MaterialState *) planstate, e->pcxt);
+			break;
+		case T_FunctionScanState:
+			/* even when not parallel-aware, for EXPLAIN ANALYZE */
+			ExecFunctionScanEstimate((FunctionScanState *) planstate, e->pcxt);
 			break;
 		default:
 			break;
@@ -585,6 +595,15 @@ ExecParallelInitializeDSM(PlanState *planstate,
 		case T_MemoizeState:
 			/* even when not parallel-aware, for EXPLAIN ANALYZE */
 			ExecMemoizeInitializeDSM((MemoizeState *) planstate, d->pcxt);
+			break;
+		case T_MaterialState:
+			/* even when not parallel-aware, for EXPLAIN ANALYZE */
+			ExecMaterialInitializeDSM((MaterialState *) planstate, d->pcxt);
+			break;
+		case T_FunctionScanState:
+			/* even when not parallel-aware, for EXPLAIN ANALYZE */
+			ExecFunctionScanInitializeDSM((FunctionScanState *) planstate,
+										  d->pcxt);
 			break;
 		default:
 			break;
@@ -1074,6 +1093,8 @@ ExecParallelReInitializeDSM(PlanState *planstate,
 		case T_SortState:
 		case T_IncrementalSortState:
 		case T_MemoizeState:
+		case T_MaterialState:
+		case T_FunctionScanState:
 			/* these nodes have DSM state, but no reinitialization is required */
 			break;
 
@@ -1154,6 +1175,12 @@ ExecParallelRetrieveInstrumentation(PlanState *planstate,
 			break;
 		case T_MemoizeState:
 			ExecMemoizeRetrieveInstrumentation((MemoizeState *) planstate);
+			break;
+		case T_MaterialState:
+			ExecMaterialRetrieveInstrumentation((MaterialState *) planstate);
+			break;
+		case T_FunctionScanState:
+			ExecFunctionScanRetrieveInstrumentation((FunctionScanState *) planstate);
 			break;
 		case T_BitmapHeapScanState:
 			ExecBitmapHeapRetrieveInstrumentation((BitmapHeapScanState *) planstate);
@@ -1483,6 +1510,15 @@ ExecParallelInitializeWorker(PlanState *planstate, ParallelWorkerContext *pwcxt)
 		case T_MemoizeState:
 			/* even when not parallel-aware, for EXPLAIN ANALYZE */
 			ExecMemoizeInitializeWorker((MemoizeState *) planstate, pwcxt);
+			break;
+		case T_MaterialState:
+			/* even when not parallel-aware, for EXPLAIN ANALYZE */
+			ExecMaterialInitializeWorker((MaterialState *) planstate, pwcxt);
+			break;
+		case T_FunctionScanState:
+			/* even when not parallel-aware, for EXPLAIN ANALYZE */
+			ExecFunctionScanInitializeWorker((FunctionScanState *) planstate,
+											 pwcxt);
 			break;
 		default:
 			break;

@@ -535,6 +535,20 @@ where   conname = 'inh_check_constraint3' and contype = 'c'
 order by conrelid::regclass::text collate "C";
 drop table p1 cascade;
 
+-- ALTER CONSTRAINT ... ENFORCED on a parent cannot mark the parent validated
+-- while a child's constraint is enforced but NOT VALID
+create table p1(f1 int constraint inh_check_constraint check (f1 > 0) not enforced);
+create table p1_c1(f1 int);
+alter table p1_c1 add constraint inh_check_constraint check (f1 > 0) not valid;
+alter table p1_c1 inherit p1;
+alter table p1 alter constraint inh_check_constraint enforced; --error
+alter table p1_c1 validate constraint inh_check_constraint;
+alter table p1 alter constraint inh_check_constraint enforced; --ok
+select conrelid::regclass, conenforced, convalidated
+from pg_constraint where conname = 'inh_check_constraint'
+order by conrelid::regclass::text collate "C";
+drop table p1 cascade;
+
 -- an inherited CHECK constraint cannot be NOT ENFORCED under an ENFORCED parent
 create table p1(f1 int constraint p1_a_check check (f1 > 0) enforced);
 create table p1_c1() inherits(p1);
@@ -1538,24 +1552,24 @@ create role regress_no_child_access;
 revoke all on permtest_grandchild from regress_no_child_access;
 grant select on permtest_parent to regress_no_child_access;
 set session authorization regress_no_child_access;
--- without stats access, these queries would produce hash join plans:
+-- without stats access, these queries would produce nested-loop plans:
 explain (costs off)
   select * from permtest_parent p1 inner join permtest_parent p2
-  on p1.a = p2.a and p1.c ~ 'a1$';
+  on p1.a = p2.a and p1.c ~ '^[0-9a-f]';
 explain (costs off)
   select * from permtest_parent p1 inner join permtest_parent p2
-  on p1.a = p2.a and left(p1.c, 3) ~ 'a1$';
+  on p1.a = p2.a and left(p1.c, 3) ~ '^[0-9a-f]';
 reset session authorization;
 revoke all on permtest_parent from regress_no_child_access;
 grant select(a,c) on permtest_parent to regress_no_child_access;
 set session authorization regress_no_child_access;
 explain (costs off)
   select p2.a, p1.c from permtest_parent p1 inner join permtest_parent p2
-  on p1.a = p2.a and p1.c ~ 'a1$';
+  on p1.a = p2.a and p1.c ~ '^[0-9a-f]';
 -- we will not have access to the expression index's stats here:
 explain (costs off)
   select p2.a, p1.c from permtest_parent p1 inner join permtest_parent p2
-  on p1.a = p2.a and left(p1.c, 3) ~ 'a1$';
+  on p1.a = p2.a and left(p1.c, 3) ~ '^[0-9a-f]';
 reset session authorization;
 revoke all on permtest_parent from regress_no_child_access;
 drop role regress_no_child_access;

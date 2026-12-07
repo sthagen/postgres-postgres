@@ -1973,8 +1973,9 @@ pg_stat_kind_info| SELECT id,
     fixed_amount,
     accessed_across_databases,
     write_to_file,
+    own_hash,
     entry_count
-   FROM pg_stat_get_kind_info() k(id, name, builtin, fixed_amount, accessed_across_databases, write_to_file, entry_count);
+   FROM pg_stat_get_kind_info() k(id, name, builtin, fixed_amount, accessed_across_databases, write_to_file, own_hash, entry_count);
 pg_stat_lock| SELECT locktype,
     waits,
     wait_time,
@@ -2167,6 +2168,8 @@ pg_stat_progress_repack| SELECT s.pid,
             WHEN 6 THEN 'swapping relation files'::text
             WHEN 7 THEN 'rebuilding index'::text
             WHEN 8 THEN 'performing final cleanup'::text
+            WHEN 9 THEN 'enabling logical decoding'::text
+            WHEN 10 THEN 'initializing logical decoding'::text
             ELSE NULL::text
         END AS phase,
     (s.param3)::oid AS repack_index_relid,
@@ -3332,7 +3335,7 @@ Rules:
   RETURNING trgt.f1,
     trgt.f2
     r6 AS
-    ON UPDATE TO rules_src DO INSTEAD  UPDATE rules_log trgt SET tag = 'updated'::text
+    ON UPDATE TO rules_src DO INSTEAD  UPDATE rules_log AS trgt SET tag = 'updated'::text
   WHERE trgt.f1 = new.f1
     r7 AS
     ON DELETE TO rules_src DO INSTEAD  WITH wins AS (
@@ -3340,10 +3343,10 @@ Rules:
           VALUES (0)
           RETURNING trgt_1.f1
         ), wupd AS (
-         UPDATE int4_tbl trgt_1 SET f1 = trgt_1.f1 + 1
+         UPDATE int4_tbl AS trgt_1 SET f1 = trgt_1.f1 + 1
           RETURNING trgt_1.f1
         ), wdel AS (
-         DELETE FROM int4_tbl trgt_1
+         DELETE FROM int4_tbl AS trgt_1
           WHERE trgt_1.f1 = 0
           RETURNING trgt_1.f1
         )
@@ -3371,7 +3374,7 @@ create rule rr as on update to rule_t1 do instead UPDATE rule_dest trgt
  f2     | integer |           |          |         | plain   |              | 
 Rules:
     rr AS
-    ON UPDATE TO rule_t1 DO INSTEAD  UPDATE rule_dest trgt SET (f2[1], f1, tag) = ( SELECT new.f2,
+    ON UPDATE TO rule_t1 DO INSTEAD  UPDATE rule_dest AS trgt SET (f2[1], f1, tag) = ( SELECT new.f2,
             new.f1,
             'updated'::character varying AS "varchar")
   WHERE trgt.f1 = new.f1
@@ -3992,7 +3995,7 @@ CREATE OR REPLACE FUNCTION public.merge_sf_test()
  RETURNS TABLE(action text, a integer, b text, id integer, data text, filling integer[], old_id integer, old_data text, old_filling integer[], new_id integer, new_data text, new_filling integer[])
  LANGUAGE sql
 BEGIN ATOMIC
- MERGE INTO sf_target t
+ MERGE INTO sf_target AS t
     USING rule_merge1 s
     ON (s.a = t.id)
     WHEN MATCHED
@@ -4060,7 +4063,7 @@ CREATE OR REPLACE FUNCTION public.merge_sf_test2()
  RETURNS void
  LANGUAGE sql
 BEGIN ATOMIC
- MERGE INTO sf_target t
+ MERGE INTO sf_target AS t
     USING rule_merge1 s
     ON (s.a = t.id)
     WHEN NOT MATCHED BY TARGET
@@ -4074,6 +4077,50 @@ END
 DROP FUNCTION merge_sf_test;
 DROP FUNCTION merge_sf_test2;
 DROP TABLE sf_target;
+-- Check dependencies of rule actions on the target columns of MERGE actions
+-- in WITH
+CREATE TABLE rule_merge_tgt (k int, a int, b int, c int);
+CREATE TABLE rule_merge_src (k int);
+CREATE RULE rule_merge_deps AS ON INSERT TO rule_merge_src
+  DO ALSO WITH m AS (
+    MERGE INTO rule_merge_tgt t USING rule_merge_src s ON t.k = s.k
+      WHEN MATCHED THEN UPDATE SET a = 0
+      WHEN NOT MATCHED THEN INSERT (k, b) VALUES (s.k, 0)
+      RETURNING t.k)
+    SELECT count(*) FROM m;
+ALTER TABLE rule_merge_tgt ALTER COLUMN a TYPE bigint;
+ERROR:  cannot alter type of a column used by a view or rule
+DETAIL:  rule rule_merge_deps on table rule_merge_src depends on column "a".
+ALTER TABLE rule_merge_tgt DROP COLUMN a;
+ERROR:  cannot drop column a of table rule_merge_tgt because other objects depend on it
+DETAIL:  rule rule_merge_deps on table rule_merge_src depends on column a of table rule_merge_tgt
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ALTER TABLE rule_merge_tgt DROP COLUMN b;
+ERROR:  cannot drop column b of table rule_merge_tgt because other objects depend on it
+DETAIL:  rule rule_merge_deps on table rule_merge_src depends on column b of table rule_merge_tgt
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ALTER TABLE rule_merge_tgt DROP COLUMN c;	-- not assigned, so OK
+SELECT pg_get_ruledef(oid, true) FROM pg_rewrite
+  WHERE rulename = 'rule_merge_deps';
+                 pg_get_ruledef                  
+-------------------------------------------------
+ CREATE RULE rule_merge_deps AS                 +
+     ON INSERT TO rule_merge_src DO  WITH m AS (+
+          MERGE INTO rule_merge_tgt AS t        +
+            USING rule_merge_src s              +
+            ON t.k = s.k                        +
+            WHEN MATCHED                        +
+             THEN UPDATE SET a = 0              +
+            WHEN NOT MATCHED                    +
+             THEN INSERT (k, b)                 +
+              VALUES (s.k, 0)                   +
+           RETURNING t.k                        +
+         )                                      +
+  SELECT count(*) AS count                      +
+    FROM m;
+(1 row)
+
+DROP TABLE rule_merge_src, rule_merge_tgt;
 --
 -- Test enabling/disabling
 --

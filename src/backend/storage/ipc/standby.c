@@ -26,6 +26,7 @@
 #include "pgstat.h"
 #include "replication/slot.h"
 #include "storage/bufmgr.h"
+#include "storage/latch.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/sinvaladt.h"
@@ -70,6 +71,12 @@ static HTAB *RecoveryLockXidHash = NULL;
 static volatile sig_atomic_t got_standby_deadlock_timeout = false;
 static volatile sig_atomic_t got_standby_delay_timeout = false;
 static volatile sig_atomic_t got_standby_lock_timeout = false;
+
+/*
+ * Frequency with which to resend buffer pin conflicts, in case new pinners
+ * snuck in after we did our last broadcast.
+ */
+#define BUFFERPIN_CONFLICT_RESEND_MS	1000
 
 static void ResolveRecoveryConflictWithVirtualXIDs(VirtualTransactionId *waitlist,
 												   RecoveryConflictReason reason,
@@ -772,7 +779,7 @@ cleanup:
  * (when not InHotStandby) is performed here, for code clarity.
  *
  * We either resolve conflicts immediately or set a timeout to wake us at
- * the limit of our patience.
+ * the limit of our patience (and then again afterwards).
  *
  * Resolve conflicts by sending a PROCSIG signal to all backends to check if
  * they hold one of the buffer pins that is blocking Startup process. If so,
@@ -795,6 +802,7 @@ void
 ResolveRecoveryConflictWithBufferPin(void)
 {
 	TimestampTz ltime;
+	bool		limit_expired = false;
 
 	Assert(InHotStandby);
 
@@ -806,6 +814,7 @@ ResolveRecoveryConflictWithBufferPin(void)
 		 * We're already behind, so clear a path as quickly as possible.
 		 */
 		SendRecoveryConflictWithBufferPin(RECOVERY_CONFLICT_BUFFERPIN);
+		limit_expired = true;
 	}
 	else
 	{
@@ -834,15 +843,32 @@ ResolveRecoveryConflictWithBufferPin(void)
 	}
 
 	/*
-	 * Wait to be signaled by UnpinBuffer() or for the wait to be interrupted
-	 * by one of the timeouts established above.
+	 * Wait to be signaled by UnpinBuffer, or for the wait to be interrupted:
+	 * either by one of the timeouts established above, or by a self-imposed
+	 * latch timeout if the limit already expired.
+	 *
+	 * (The latter is needed because a backend that pins the buffer after it
+	 * has processed our signal would never be told to cancel, and UnpinBuffer
+	 * only wakes us when the last other pin goes away.  So wake up
+	 * periodically, to let our caller recheck the buffer and come back here
+	 * to resend the signal.)
 	 *
 	 * We assume that only UnpinBuffer() and the timeout requests established
 	 * above can wake us up here. WakeupRecovery() called by walreceiver or
 	 * SIGHUP signal handler, etc cannot do that because it uses the different
 	 * latch from that ProcWaitForSignal() waits on.
 	 */
-	ProcWaitForSignal(WAIT_EVENT_BUFFER_CLEANUP);
+	if (limit_expired)
+	{
+		(void) WaitLatch(MyLatch,
+						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 BUFFERPIN_CONFLICT_RESEND_MS,
+						 WAIT_EVENT_BUFFER_CLEANUP);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+	else
+		ProcWaitForSignal(WAIT_EVENT_BUFFER_CLEANUP);
 
 	if (got_standby_delay_timeout)
 		SendRecoveryConflictWithBufferPin(RECOVERY_CONFLICT_BUFFERPIN);
@@ -1287,7 +1313,7 @@ LogStandbySnapshot(void)
 	RunningTransactions running;
 	xl_standby_lock *locks;
 	int			nlocks;
-	bool		logical_decoding_enabled = IsLogicalDecodingEnabled();
+	bool		xlog_logical_info;
 
 	Assert(XLogStandbyInfoActive());
 
@@ -1301,6 +1327,33 @@ LogStandbySnapshot(void)
 		return GetInsertRecPtr();
 	}
 #endif
+
+	/*
+	 * Decide whether to hold ProcArrayLock until the xl_running_xacts record
+	 * is inserted (see below). We check the shared xlog_logical_info flag
+	 * rather than whether logical decoding is enabled: the activation sets
+	 * the flag and waits for all processes to absorb the barrier before it
+	 * marks logical decoding as enabled, so a process that has already
+	 * absorbed the barrier would otherwise not hold the lock while the
+	 * activation completes. The process-local cache doesn't work either, as
+	 * its update is deferred until the end of the transaction if we have an
+	 * XID.
+	 *
+	 * If the flag is off here, a concurrent activation cannot complete until
+	 * we absorb the barrier, which we don't do before inserting the record
+	 * since nothing below processes interrupts.
+	 *
+	 * This must be checked before acquiring ProcArrayLock, because taking
+	 * LogicalDecodingControlLock while holding ProcArrayLock could deadlock
+	 * with DisableLogicalDecoding() and CreateInitDecodingContext().
+	 */
+	xlog_logical_info = IsXLogLogicalInfoEnabled();
+
+	/*
+	 * Tests stop here to let a concurrent activation complete. Note that a
+	 * process waiting here can absorb the barrier, unlike in the code below.
+	 */
+	INJECTION_POINT("log-standby-snapshot", NULL);
 
 	/*
 	 * Get details of any AccessExclusiveLocks being held at the moment.
@@ -1328,17 +1381,25 @@ LogStandbySnapshot(void)
 	 * record. Fortunately this routine isn't executed frequently, and it's
 	 * only a shared lock.
 	 */
-	if (!logical_decoding_enabled)
+	if (!xlog_logical_info)
 		LWLockRelease(ProcArrayLock);
 
 	recptr = LogCurrentRunningXacts(running);
 
 	/* Release lock if we kept it longer ... */
-	if (logical_decoding_enabled)
+	if (xlog_logical_info)
 		LWLockRelease(ProcArrayLock);
 
 	/* GetRunningTransactionData() acquired XidGenLock, we must release it */
 	LWLockRelease(XidGenLock);
+
+	/*
+	 * If xlog_logical_info was false, logical decoding cannot have been
+	 * enabled since we checked it, as we haven't processed interrupts since
+	 * then. This must be checked after releasing XidGenLock to avoid
+	 * deadlocks.
+	 */
+	Assert(xlog_logical_info || !IsLogicalDecodingEnabled());
 
 	return recptr;
 }

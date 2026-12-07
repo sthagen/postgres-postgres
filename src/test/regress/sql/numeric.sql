@@ -713,6 +713,8 @@ SELECT x1, x2,
   log(x1, x2)
 FROM v AS v1(x1), v AS v2(x2);
 
+SELECT log('0.5'::numeric, 'inf');
+SELECT log('1'::numeric, 'inf');
 SELECT log('0'::numeric, '10');
 SELECT log('10'::numeric, '0');
 SELECT log('-inf'::numeric, '10');
@@ -1015,6 +1017,19 @@ SELECT exp,
   to_char(('1.2345e'||exp)::numeric, '9.999EEEE') as numeric
 FROM v;
 
+-- Rounding the significand must preserve normalised scientific notation.
+WITH v(val, fmt) AS
+  (VALUES (99::numeric, '9EEEE'),
+          (-99, '9EEEE'),
+          (9.994, '9.99EEEE'),
+          (9.995, '9.99EEEE'),
+          (-9.994, '9.99EEEE'),
+          (-9.995, '9.99EEEE'),
+          (0, '9.99EEEE'),
+          (1, '9.99EEEE'))
+SELECT val, fmt, to_char(val, fmt)
+FROM v;
+
 WITH v(val) AS
   (VALUES('0'::numeric),('-4.2'),('4.2e9'),('1.2e-5'),('inf'),('-inf'),('nan'))
 SELECT val,
@@ -1033,6 +1048,7 @@ FROM v;
 
 SELECT to_char('100'::numeric, 'FM999.9');
 SELECT to_char('100'::numeric, 'FM999.');
+SELECT to_char('100'::numeric, 'FM999.SG "items"');
 SELECT to_char('100'::numeric, 'FM999');
 SELECT to_char('12345678901'::float8, 'FM9999999999D9999900000000000000000');
 

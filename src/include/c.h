@@ -305,6 +305,40 @@ extern "C++"
 #endif
 
 /*
+ * pg_attribute_returns_nonnull means the function never returns NULL.  It
+ * must be placed in front of the declaration, which is where the MSVC
+ * annotation _Ret_notnull_ requires it to be.
+ *
+ * https://gcc.gnu.org/onlinedocs/gcc/Common-Attributes.html#index-returns_005fnonnull
+ */
+#if __has_attribute (returns_nonnull)
+#define pg_attribute_returns_nonnull __attribute__((returns_nonnull))
+#elif defined(_MSC_VER)
+#define pg_attribute_returns_nonnull _Ret_notnull_
+#else
+#define pg_attribute_returns_nonnull
+#endif
+
+/*
+ * pg_attribute_strict_flex_array(N) overrides -fstrict-flex-arrays=N for a
+ * particular struct field.  It can be used for example to annotate genuine
+ * trailing one-element array fields, which would under -fstrict-flex-arrays=1
+ * otherwise be considered flexible array members and be excluded from bounds
+ * checking.  Use pg_attribute_strict_flex_array(3) for such a case.
+ *
+ * Note that it is possible that the command-line option is supported but not
+ * the attribute.  To stay on the safe side, the attribute should not set a
+ * lower level than the global setting given by the command-line option.
+ *
+ * https://gcc.gnu.org/onlinedocs/gcc/Common-Attributes.html#index-strict_005fflex_005farray
+ */
+#if __has_attribute (strict_flex_array)
+#define pg_attribute_strict_flex_array(N) __attribute__((strict_flex_array(N)))
+#else
+#define pg_attribute_strict_flex_array(N)
+#endif
+
+/*
  * pg_attribute_target allows specifying different target options that the
  * function should be compiled with (e.g., for using special CPU instructions).
  * Note that there still needs to be a configure-time check to verify that a
@@ -1405,11 +1439,11 @@ typedef struct PGAlignedXLogBlock PGAlignedXLogBlock;
  * will fail.  In the C++ implementation, const_cast will error for
  * non-pointers.)
  *
- * Please note IT IS NOT SAFE to cast constness away if the result will ever
- * be modified (it would be undefined behaviour). Doing so anyway can cause
- * compiler misoptimizations or runtime crashes (modifying readonly memory).
- * It is only safe to use when the result will not be modified, but API
- * design or language restrictions prevent you from declaring that
+ * Please note IT IS NOT SAFE to modify an object through the result if the
+ * object itself was defined as const (it would be undefined behaviour).
+ * Doing so anyway can cause compiler misoptimizations or runtime crashes
+ * (modifying readonly memory).  These macros are meant for when API design
+ * or language restrictions prevent you from declaring the actual constness
  * (e.g. because a function returns both const and non-const variables).
  *
  * unconstify_constexpr is for contexts where a constant expression is
@@ -1420,15 +1454,28 @@ typedef struct PGAlignedXLogBlock PGAlignedXLogBlock;
  *
  * (An unvolatize_constexpr doesn't seem necessary, but it could be added if
  * required.)
+ *
+ * unconstify checks that expr has type "const underlying_type", with const
+ * prepended textually.  So the const binds to the base type spelled first,
+ * for example, unconstify(char **, x) casts a "const char **" to "char **".
+ * That means it cannot remove a const that qualifies a pointer type spelled
+ * with "*", as in "char *const *".  For that, use unconstify_pointee, which
+ * takes the pointed-to type and turns a "pointee_type const *" into a
+ * "pointee_type *".  For example, unconstify_pointee(char *, argv) casts a
+ * "char *const *" to "char **".
  */
 #if defined(__cplusplus)
 #define unconstify(underlying_type, expr) const_cast<underlying_type>(expr)
+#define unconstify_pointee(pointee_type, expr) const_cast<pointee_type *>(expr)
 #define unconstify_constexpr(underlying_type, expr) const_cast<underlying_type>(expr)
 #define unvolatize(underlying_type, expr) const_cast<underlying_type>(expr)
 #else							/* !__cplusplus */
 #define unconstify(underlying_type, expr) \
 	(StaticAssertVariableIsOfTypeMacro(expr, const underlying_type), \
 	 (underlying_type) (expr))
+#define unconstify_pointee(pointee_type, expr) \
+	(StaticAssertVariableIsOfTypeMacro(expr, pointee_type const *), \
+	 (pointee_type *) (expr))
 #define unvolatize(underlying_type, expr) \
 	(StaticAssertVariableIsOfTypeMacro(expr, volatile underlying_type), \
 	 (underlying_type) (expr))
@@ -1592,6 +1639,7 @@ typedef struct pg_signal_info
  * setjmp.  We now support the case only on Windows.  However, it seems
  * that MinGW-64 has some longstanding issues in its setjmp support,
  * so on that toolchain we cheat and use gcc's builtins.
+ * If you change this, see also PG_PERL_TRY in plperl.h.
  */
 #ifdef WIN32
 #ifdef __MINGW64__

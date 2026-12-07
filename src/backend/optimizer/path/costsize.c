@@ -165,6 +165,7 @@ bool		enable_parallel_hash = true;
 bool		enable_partition_pruning = true;
 bool		enable_presorted_aggregate = true;
 bool		enable_async_append = true;
+bool		enable_async_merge_append = true;
 
 typedef struct
 {
@@ -2801,7 +2802,7 @@ cost_agg(Path *path, PlannerInfo *root,
 		 List *quals,
 		 int disabled_nodes,
 		 Cost input_startup_cost, Cost input_total_cost,
-		 double input_tuples, double input_width)
+		 double input_tuples, int input_width)
 {
 	double		output_tuples;
 	Cost		startup_cost;

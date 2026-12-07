@@ -79,7 +79,9 @@
 /*
  * Struct for controlling the logical decoding status.
  *
- * This struct is protected by LogicalDecodingControlLock.
+ * This struct is protected by LogicalDecodingControlLock.  The postmaster,
+ * which cannot acquire locks, reads logical_decoding_enabled without it; see
+ * IsLogicalDecodingEnabledNoLock().
  */
 typedef struct LogicalDecodingCtlData
 {
@@ -99,10 +101,12 @@ typedef struct LogicalDecodingCtlData
 
 	/*
 	 * End LSN of the last XLOG_LOGICAL_DECODING_STATUS_CHANGE record that
-	 * enabled logical decoding, or InvalidXLogRecPtr if none has been
-	 * replayed since the server started. Checking it with
-	 * logical_decoding_enabled tells from which point on WAL was written with
-	 * logical decoding enabled; see StandbyLogicalDecodingEnabledSince().
+	 * enabled logical decoding during recovery (either replayed or written at
+	 * the end of recovery), or InvalidXLogRecPtr if none has occurred since
+	 * the server started. Checking it with logical_decoding_enabled tells
+	 * from which point on WAL was written with logical decoding enabled; see
+	 * GetLogicalDecodingEnabledLSN() and
+	 * StandbyLogicalDecodingEnabledSince().
 	 *
 	 * WAL records that disable logical decoding are deliberately not tracked
 	 * here. logical_decoding_enabled is false while decoding is off, which is
@@ -111,7 +115,7 @@ typedef struct LogicalDecodingCtlData
 	 * This is maintained only during recovery and is not persisted, so it
 	 * says nothing about a status change replayed in an earlier server run.
 	 */
-	XLogRecPtr	last_replayed_enable_lsn;
+	XLogRecPtr	last_enable_lsn;
 } LogicalDecodingCtlData;
 
 static LogicalDecodingCtlData *LogicalDecodingCtl = NULL;
@@ -144,7 +148,7 @@ static bool XLogLogicalInfoUpdatePending = false;
 
 static void update_xlog_logical_info(void);
 static void abort_logical_decoding_activation(int code, Datum arg);
-static void write_logical_decoding_status_update_record(bool status);
+static XLogRecPtr write_logical_decoding_status_update_record(bool status);
 
 static void
 LogicalDecodingCtlShmemRequest(void *arg)
@@ -161,7 +165,7 @@ LogicalDecodingCtlShmemInit(void *arg)
 	LogicalDecodingCtl->xlog_logical_info = false;
 	LogicalDecodingCtl->logical_decoding_enabled = false;
 	LogicalDecodingCtl->pending_disable = false;
-	LogicalDecodingCtl->last_replayed_enable_lsn = InvalidXLogRecPtr;
+	LogicalDecodingCtl->last_enable_lsn = InvalidXLogRecPtr;
 }
 
 /*
@@ -239,6 +243,41 @@ IsLogicalDecodingEnabled(void)
 }
 
 /*
+ * Like IsLogicalDecodingEnabled(), but read the flag without taking
+ * LogicalDecodingControlLock.
+ *
+ * This is for the postmaster, which has no PGPROC and so must not wait for
+ * an LWLock.  The result may be stale; callers must tolerate that.
+ */
+bool
+IsLogicalDecodingEnabledNoLock(void)
+{
+	return LogicalDecodingCtl->logical_decoding_enabled;
+}
+
+/*
+ * Return the end LSN of the last XLOG_LOGICAL_DECODING_STATUS_CHANGE record
+ * that enabled logical decoding during recovery, or InvalidXLogRecPtr if
+ * none has occurred since the server started.
+ *
+ * last_enable_lsn is maintained only during recovery, so this is
+ * intended for callers that have checked RecoveryInProgress(). Unlike
+ * StandbyLogicalDecodingEnabledSince(), we do not assert RecoveryInProgress()
+ * here because recovery may end concurrently right after the caller's check.
+ */
+XLogRecPtr
+GetLogicalDecodingEnabledLSN(void)
+{
+	XLogRecPtr	lsn;
+
+	LWLockAcquire(LogicalDecodingControlLock, LW_SHARED);
+	lsn = LogicalDecodingCtl->last_enable_lsn;
+	LWLockRelease(LogicalDecodingControlLock);
+
+	return lsn;
+}
+
+/*
  * Return true if logical decoding has been enabled continuously from the given
  * LSN up to the current replay position, that is, if the WAL in that range
  * was written with logical decoding enabled.
@@ -257,7 +296,7 @@ StandbyLogicalDecodingEnabledSince(XLogRecPtr lsn)
 
 	LWLockAcquire(LogicalDecodingControlLock, LW_SHARED);
 	result = LogicalDecodingCtl->logical_decoding_enabled &&
-		lsn >= LogicalDecodingCtl->last_replayed_enable_lsn;
+		lsn >= LogicalDecodingCtl->last_enable_lsn;
 	LWLockRelease(LogicalDecodingControlLock);
 
 	return result;
@@ -299,9 +338,9 @@ AtEOXact_LogicalCtl(void)
 
 /*
  * Writes an XLOG_LOGICAL_DECODING_STATUS_CHANGE WAL record with the given
- * status.
+ * status, and returns the end LSN of the inserted record.
  */
-static void
+static XLogRecPtr
 write_logical_decoding_status_update_record(bool status)
 {
 	XLogRecPtr	recptr;
@@ -310,6 +349,8 @@ write_logical_decoding_status_update_record(bool status)
 	XLogRegisterData(&status, sizeof(bool));
 	recptr = XLogInsert(RM_XLOG_ID, XLOG_LOGICAL_DECODING_STATUS_CHANGE);
 	XLogFlush(recptr);
+
+	return recptr;
 }
 
 /*
@@ -415,7 +456,7 @@ EnableLogicalDecoding(XLogRecPtr lsn)
 	 */
 	Assert(RecoveryInProgress() == XLogRecPtrIsValid(lsn));
 	if (XLogRecPtrIsValid(lsn))
-		LogicalDecodingCtl->last_replayed_enable_lsn = lsn;
+		LogicalDecodingCtl->last_enable_lsn = lsn;
 
 	/* Return if it is already enabled */
 	if (LogicalDecodingCtl->logical_decoding_enabled)
@@ -664,9 +705,9 @@ DisableLogicalDecoding(void)
 }
 
 /*
- * Updates the logical decoding status at end of recovery, and ensures that
- * all running processes have the updated XLogLogicalInfo status. This
- * function must be called before accepting writes.
+ * Update the logical decoding status at end of recovery, synchronizing
+ * process-local WAL logging state when necessary. This function must
+ * be called before accepting writes.
  */
 void
 UpdateLogicalDecodingStatusEndOfRecovery(void)
@@ -717,6 +758,8 @@ UpdateLogicalDecodingStatusEndOfRecovery(void)
 	 */
 	if (new_status != LogicalDecodingCtl->logical_decoding_enabled)
 	{
+		XLogRecPtr	recptr;
+
 		/*
 		 * Update both the logical decoding status and logical WAL logging
 		 * status. Unlike toggling these status during non-recovery, we don't
@@ -738,24 +781,38 @@ UpdateLogicalDecodingStatusEndOfRecovery(void)
 		 */
 		LogicalDecodingCtl->pending_disable = false;
 
-		LWLockRelease(LogicalDecodingControlLock);
-
-		write_logical_decoding_status_update_record(new_status);
+		/*
+		 * Write the WAL record and update last_enable_lsn before releasing
+		 * LogicalDecodingControlLock so that concurrent slot creation before
+		 * recovery completes sees the new LSN.
+		 */
+		recptr = write_logical_decoding_status_update_record(new_status);
+		if (new_status)
+			LogicalDecodingCtl->last_enable_lsn = recptr;
 	}
-	else
-		LWLockRelease(LogicalDecodingControlLock);
+
+	LWLockRelease(LogicalDecodingControlLock);
 
 	/*
-	 * Ensure all running processes have the updated status. We don't need to
-	 * wait for running transactions to finish as we don't accept any writes
-	 * yet. On the other hand, we need to wait for synchronizing
-	 * XLogLogicalInfo even if we've not updated the status above as the
-	 * status have been turned on and off during recovery, having running
-	 * processes have different status on their local caches.
+	 * With wal_level = logical, XLogLogicalInfoActive() is always true, so no
+	 * barrier is needed.
+	 *
+	 * Otherwise, notify all processes to refresh XLogLogicalInfo. Wait only
+	 * if new_status is true, even if the shared status is unchanged, since
+	 * recovery may have left stale caches. Writes are not yet allowed, so we
+	 * need not wait for running transactions to finish.
+	 *
+	 * If new_status is false, stale caches only cause extra logical
+	 * information in WAL, which is safe (see DisableLogicalDecoding()).
 	 */
-	if (IsUnderPostmaster)
-		WaitForProcSignalBarrier(
-								 EmitProcSignalBarrier(PROCSIGNAL_BARRIER_UPDATE_XLOG_LOGICAL_INFO));
+	if (IsUnderPostmaster && wal_level != WAL_LEVEL_LOGICAL)
+	{
+		uint64		generation;
+
+		generation = EmitProcSignalBarrier(PROCSIGNAL_BARRIER_UPDATE_XLOG_LOGICAL_INFO);
+		if (new_status)
+			WaitForProcSignalBarrier(generation);
+	}
 
 	INJECTION_POINT("startup-logical-decoding-status-change-end-of-recovery", NULL);
 }

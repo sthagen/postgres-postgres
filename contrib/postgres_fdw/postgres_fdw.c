@@ -26,6 +26,7 @@
 #include "executor/instrument.h"
 #include "foreign/fdwapi.h"
 #include "funcapi.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -527,7 +528,7 @@ static void get_remote_estimate(const char *sql,
 static void adjust_foreign_grouping_path_cost(PlannerInfo *root,
 											  List *pathkeys,
 											  double retrieved_rows,
-											  double width,
+											  int width,
 											  double limit_tuples,
 											  int *p_disabled_nodes,
 											  Cost *p_startup_cost,
@@ -609,6 +610,7 @@ static RemoteAttributeMapping *build_remattrmap(Relation relation, List *va_cols
 												int *p_attrcnt, StringInfo column_list);
 static void free_remattrmap(RemoteAttributeMapping *map, int len);
 static bool attname_in_list(const char *attname, List *va_cols);
+static bool attname_ascii_only(const char *attname);
 static int	remattrmap_cmp(const void *v1, const void *v2);
 static bool match_attrmap(PGresult *res,
 						  const char *local_schemaname,
@@ -1887,7 +1889,8 @@ postgresReScanForeignScan(ForeignScanState *node)
 
 	/*
 	 * If the node is async-capable, any asynchronous fetch made for it should
-	 * have been processed before we get here (see ExecAppendAsyncReset()).
+	 * have been processed before we get here (see ExecAppendAsyncReset() and
+	 * ExecMergeAppendAsyncReset()).
 	 */
 	Assert(!fsstate->async_capable || !fsstate->conn_state->pendingAreq ||
 		   fsstate->conn_state->pendingAreq->requestee != (PlanState *) node);
@@ -3938,6 +3941,9 @@ get_remote_estimate(const char *sql, PGconn *conn,
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 		pgfdw_report_error(res, conn, sql);
 
+	if (PQntuples(res) < 1 || PQnfields(res) != 1)
+		elog(ERROR, "unexpected result from remote EXPLAIN command");
+
 	/*
 	 * Extract cost numbers for topmost plan node.  Note we search for a left
 	 * paren from the end of the line to avoid being confused by other uses of
@@ -3962,7 +3968,7 @@ static void
 adjust_foreign_grouping_path_cost(PlannerInfo *root,
 								  List *pathkeys,
 								  double retrieved_rows,
-								  double width,
+								  int width,
 								  double limit_tuples,
 								  int *p_disabled_nodes,
 								  Cost *p_startup_cost,
@@ -5914,6 +5920,9 @@ fetch_remote_statistics(Relation relation,
 		/* Try to get attribute stats if needed. */
 		if (attrcnt > 0)
 		{
+			const char *remote_encoding = NULL;
+			const char *local_encoding = NULL;
+
 			/*
 			 * The fetch_attstats query sends COLLATE "C" to the remote
 			 * server; if it hasn't got it, fallback to sampling.
@@ -5926,6 +5935,57 @@ fetch_remote_statistics(Relation relation,
 							   server->servername));
 				goto fetch_cleanup;
 			}
+
+			/*
+			 * If the remote server's encoding is unknown, fallback to
+			 * sampling.
+			 */
+			remote_encoding = PQparameterStatus(conn, "server_encoding");
+			if (remote_encoding == NULL)
+			{
+				ereport(WARNING,
+						errmsg("could not import statistics for foreign table \"%s.%s\" --- the encoding of foreign server \"%s\" is unknown",
+							   local_schemaname, local_relname,
+							   server->servername));
+				goto fetch_cleanup;
+			}
+
+			/*
+			 * When the fetch_attstats query is executed below, attribute
+			 * names come back encoded per client_encoding, which we set to
+			 * our own encoding in connection.c.  If any of them have
+			 * non-ASCII bytes and the remote server's encoding differs from
+			 * ours, that conversion isn't guaranteed to be one-to-one (e.g.
+			 * two distinct EUC_JP code points can both map to the same UTF8
+			 * one), so two differently-named remote columns could arrive with
+			 * identical bytes.  Also, even when that doesn't happen, remote
+			 * sorting of such columns with COLLATE "C" might still produce
+			 * different results than local sorting with strcmp().  Matching
+			 * statistics to columns by attribute name isn't safe then, so
+			 * fallback to sampling.  Note that plain ASCII names aren't at
+			 * risk: every server encoding we support is an ASCII-compatible
+			 * superset.
+			 */
+			local_encoding = GetDatabaseEncodingName();
+			if (strcmp(remote_encoding, local_encoding) != 0)
+				for (int mapidx = 0; mapidx < attrcnt; mapidx++)
+					if (!attname_ascii_only(remattrmap[mapidx].remote_attname))
+					{
+						ereport(WARNING,
+								errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("could not import statistics for foreign table \"%s.%s\" --- unable to fetch attribute statistics for non-ASCII named column \"%s\" of remote table \"%s.%s\" because encoding \"%s\" of foreign server \"%s\" differs from local encoding \"%s\"",
+									   local_schemaname, local_relname,
+									   remattrmap[mapidx].remote_attname,
+									   remote_schemaname, remote_relname,
+									   remote_encoding, server->servername,
+									   local_encoding));
+						goto fetch_cleanup;
+					}
+
+			/* Sort the mappings by remote_attname if needed. */
+			if (attrcnt > 1)
+				qsort(remattrmap, attrcnt, sizeof(RemoteAttributeMapping),
+					  remattrmap_cmp);
 
 			/* Fetch attribute stats. */
 			remstats->att = attstats = fetch_attstats(conn,
@@ -6143,10 +6203,6 @@ build_remattrmap(Relation relation, List *va_cols,
 	}
 	appendStringInfoChar(column_list, ']');
 
-	/* Sort the mappings by remote_attname if needed. */
-	if (attrcnt > 1)
-		qsort(remattrmap, attrcnt, sizeof(RemoteAttributeMapping), remattrmap_cmp);
-
 	*p_attrcnt = attrcnt;
 	return remattrmap;
 }
@@ -6195,6 +6251,20 @@ attname_in_list(const char *attname, List *va_cols)
 }
 
 /*
+ * Test if an attribute name is ASCII-only.
+ */
+static bool
+attname_ascii_only(const char *attname)
+{
+	for (const unsigned char *p = (const unsigned char *) attname; *p; p++)
+	{
+		if (*p > 0x7F)
+			return false;
+	}
+	return true;
+}
+
+/*
  * Compare two RemoteAttributeMappings for sorting.
  */
 static int
@@ -6209,10 +6279,10 @@ remattrmap_cmp(const void *v1, const void *v2)
 /*
  * Match local columns to result set rows.
  *
- * As the result set consists of the attribute stats for some/all of distinct
- * mapped remote columns in the RemoteAttributeMapping, every entry in it
- * should have at most one match in the result set; which is also ordered by
- * remote_attname, so we find such pairs by doing a merge join.
+ * As the result set consists of the attribute stats for distinct mapped
+ * remote columns, every entry in the RemoteAttributeMapping should have at
+ * most one match in the result set; which is also ordered by remote_attname,
+ * so we find such pairs by doing a merge join.
  *
  * Returns true if every entry in it has a match, and false if not.
  */
@@ -6271,8 +6341,8 @@ match_attrmap(PGresult *res,
 		row += 1;
 
 		/*
-		 * If the attname in the entry is less than that in the next stats
-		 * row, it means the stats for the entry are missing.
+		 * If the remote_attname in the entry is less than that in the next
+		 * stats row, it means the stats for the entry are missing.
 		 */
 		if (strcmp(remattrmap[mapidx].remote_attname,
 				   PQgetvalue(res, row, ATTSTATS_ATTNAME)) < 0)
@@ -6304,7 +6374,7 @@ match_attrmap(PGresult *res,
 }
 
 /*
- * Import fetched statistics into the local statistics tables.
+ * Attempt to import fetched statistics into the local statistics tables.
  */
 static bool
 import_fetched_statistics(Relation relation,
@@ -6314,6 +6384,12 @@ import_fetched_statistics(Relation relation,
 						  const RemoteAttributeMapping *remattrmap,
 						  int attrcnt)
 {
+	/*
+	 * ATTSTATS_NUM_FIELDS corresponds to the number of NullableDatum
+	 * arguments for import_attribute_statistics(), which is larger than that
+	 * for import_relation_statistics().  Therefore, a NullableDatum array of
+	 * that length is used to store data for each argument in both functions.
+	 */
 	NullableDatum args[ATTSTATS_NUM_FIELDS];
 
 	/* Set the 'version' parameter, which is common to both statistics. */
@@ -6476,7 +6552,7 @@ set_float_arg(NullableDatum *arg, const char *s)
 {
 	if (s)
 	{
-		float4		val = float4in_internal((char *) s, NULL, "float", s, NULL);
+		float4		val = float4in_internal(s, NULL, "float", s, NULL);
 
 		arg->value = Float4GetDatum(val);
 		arg->isnull = false;
@@ -6687,6 +6763,10 @@ postgresImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 	res = pgfdw_exec_query(conn, buf.data, NULL);
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 		pgfdw_report_error(res, conn, buf.data);
+
+	/* The query always returns eight columns, using NULLs as needed. */
+	if (PQnfields(res) != 8)
+		elog(ERROR, "unexpected result from remote schema import query");
 
 	/* Process results */
 	numrows = PQntuples(res);
@@ -8268,19 +8348,25 @@ add_foreign_ordered_paths(PlannerInfo *root, RelOptInfo *input_rel,
 	merge_fdw_options(fpinfo, ifpinfo, NULL);
 
 	/*
-	 * If the input_rel is a base or join relation, we would already have
-	 * considered pushing down the final sort to the remote server when
-	 * creating pre-sorted foreign paths for that relation, because the
-	 * query_pathkeys is set to the root->sort_pathkeys in that case (see
-	 * standard_qp_callback()).
+	 * If the input_rel is a base or join relation,
+	 * add_paths_with_pathkeys_for_rel() already considered the creation of
+	 * paths to suit query_pathkeys.  sort_pathkeys can be NIL here despite
+	 * the query having an ORDER BY clause, and query_pathkeys can be set to
+	 * setop_pathkeys (see standard_qp_callback()).
 	 */
 	if (input_rel->reloptkind == RELOPT_BASEREL ||
 		input_rel->reloptkind == RELOPT_JOINREL)
 	{
-		Assert(root->query_pathkeys == root->sort_pathkeys);
+		/* mark pushdown as safe when no sort is required for the ORDER BY */
+		if (root->sort_pathkeys == NIL)
+			fpinfo->pushdown_safe = true;
+		else
+		{
+			Assert(root->query_pathkeys == root->sort_pathkeys);
 
-		/* Safe to push down if the query_pathkeys is safe to push down */
-		fpinfo->pushdown_safe = ifpinfo->qp_is_pushdown_safe;
+			/* Safe to push down if the query_pathkeys are safe to push down */
+			fpinfo->pushdown_safe = ifpinfo->qp_is_pushdown_safe;
+		}
 
 		return;
 	}
@@ -8651,11 +8737,13 @@ postgresForeignAsyncConfigureWait(AsyncRequest *areq)
 	ForeignScanState *node = (ForeignScanState *) areq->requestee;
 	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
 	AsyncRequest *pendingAreq = fsstate->conn_state->pendingAreq;
-	AppendState *requestor = (AppendState *) areq->requestor;
-	WaitEventSet *set = requestor->as_eventset;
+	PlanState  *requestor = areq->requestor;
+	WaitEventSet *set = ExecAsyncGetRequestorEventSet(requestor);
 
 	/* This should not be called unless callback_pending */
 	Assert(areq->callback_pending);
+	/* The requestor should be an Append or MergeAppend node */
+	Assert(IsA(requestor, AppendState) || IsA(requestor, MergeAppendState));
 
 	/*
 	 * If process_pending_request() has been invoked on the given request
@@ -8676,37 +8764,48 @@ postgresForeignAsyncConfigureWait(AsyncRequest *areq)
 	/* The core code would have registered postmaster death event */
 	Assert(GetNumRegisteredWaitEvents(set) >= 1);
 
-	/* Begin an asynchronous data fetch if not already done */
+	/* Begin an asynchronous data fetch if appropriate */
 	if (!pendingAreq)
 		fetch_more_data_begin(areq);
-	else if (pendingAreq->requestor != areq->requestor)
+	else if (pendingAreq->requestor != requestor)
 	{
 		/*
-		 * This is the case when the in-process request was made by another
-		 * Append.  Note that it might be useless to process the request made
-		 * by that Append, because the query might not need tuples from that
-		 * Append anymore; so we avoid processing it to begin a fetch for the
-		 * given request if possible.  If there are any child subplans of the
-		 * same parent that are ready for new requests, skip the given
-		 * request.  Likewise, if there are any configured events other than
-		 * the postmaster death event, skip it.  Otherwise, process the
-		 * in-process request, then begin a fetch to configure the event
-		 * below, because we might otherwise end up with no configured events
-		 * other than the postmaster death event.
+		 * This is the case when an asynchronous request made by another
+		 * requestor is currently in-progress.  If our requestor is an Append,
+		 * consider skipping configuration of the file descriptor event to
+		 * improve concurrency.  If it's a MergeAppend, it cannot make
+		 * progress unless the given request returns a result; in which case
+		 * configure the file descriptor event below.
 		 */
-		if (!bms_is_empty(requestor->as_needrequest))
-			return;
-		if (GetNumRegisteredWaitEvents(set) > 1)
-			return;
+		if (IsA(requestor, AppendState))
+		{
+			/*
+			 * If the Append node already has results that are ready for new
+			 * requests or it has already configured file descriptor events
+			 * for other subplans, skip the configuration.
+			 */
+			if (!bms_is_empty(((AppendState *) requestor)->as_needrequest))
+				return;
+			if (GetNumRegisteredWaitEvents(set) > 1)
+				return;
+		}
+
+		/*
+		 * Otherwise, process the in-progress request, begin an asynchronous
+		 * data fetch for the given request, and configure the file descriptor
+		 * event below.
+		 */
 		process_pending_request(pendingAreq);
 		fetch_more_data_begin(areq);
 	}
 	else if (pendingAreq->requestee != areq->requestee)
 	{
 		/*
-		 * This is the case when the in-process request was made by the same
-		 * parent but for a different child.  Since we configure only the
-		 * event for the request made for that child, skip the given request.
+		 * This is the case when an asynchronous request made by the requestor
+		 * for another subplan is currently in-progress.  Skip the
+		 * configuration even in the MergeAppend case; in that case just defer
+		 * the configuration until the caller drains the request(s) for
+		 * preceding subplan(s).
 		 */
 		return;
 	}

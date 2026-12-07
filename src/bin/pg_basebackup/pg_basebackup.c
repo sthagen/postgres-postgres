@@ -329,7 +329,7 @@ tablespace_list_append(const char *arg)
 	dst_ptr = dst = cell->old_dir;
 	for (arg_ptr = arg; *arg_ptr; arg_ptr++)
 	{
-		if (dst_ptr - dst >= MAXPGPATH)
+		if (dst_ptr - dst >= MAXPGPATH - 1)
 			pg_fatal("directory name too long");
 
 		if (*arg_ptr == '\\' && *(arg_ptr + 1) == '=')
@@ -1399,8 +1399,8 @@ ReceiveArchiveStreamChunk(size_t r, char *copybuf, void *callback_data)
 				if (state->manifest_buffer != NULL)
 				{
 					/* Manifest data, buffer in memory. */
-					appendPQExpBuffer(state->manifest_buffer, copybuf + 1,
-									  r - 1);
+					appendBinaryPQExpBuffer(state->manifest_buffer, copybuf + 1,
+											r - 1);
 				}
 				else if (state->manifest_file != NULL)
 				{
@@ -1730,7 +1730,7 @@ ReceiveBackupManifestInMemoryChunk(size_t r, char *copybuf,
 {
 	PQExpBuffer buf = callback_data;
 
-	appendPQExpBuffer(buf, copybuf, r);
+	appendBinaryPQExpBuffer(buf, copybuf, r);
 }
 
 static void
@@ -1999,9 +1999,9 @@ BaseBackup(char *compression_algorithm, char *compression_detail,
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 		pg_fatal("could not initiate base backup: %s",
 				 PQerrorMessage(conn));
-	if (PQntuples(res) != 1)
-		pg_fatal("server returned unexpected response to BASE_BACKUP command; got %d rows and %d fields, expected %d rows and %d fields",
-				 PQntuples(res), PQnfields(res), 1, 2);
+	if (PQntuples(res) != 1 || PQnfields(res) < 1)
+		pg_fatal("server returned unexpected response to BASE_BACKUP command; got %d rows and %d fields, expected %d rows and %d or more fields",
+				 PQntuples(res), PQnfields(res), 1, 1);
 
 	strlcpy(xlogstart, PQgetvalue(res, 0, 0), sizeof(xlogstart));
 
@@ -2030,8 +2030,9 @@ BaseBackup(char *compression_algorithm, char *compression_detail,
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 		pg_fatal("could not get backup header: %s",
 				 PQerrorMessage(conn));
-	if (PQntuples(res) < 1)
-		pg_fatal("no data returned from server");
+	if (PQntuples(res) < 1 || PQnfields(res) < 3)
+		pg_fatal("could not get backup header: got %d rows and %d fields, expected %d or more rows and %d or more fields",
+				 PQntuples(res), PQnfields(res), 1, 3);
 
 	/*
 	 * Sum up the total size, for progress reporting
@@ -2172,8 +2173,9 @@ BaseBackup(char *compression_algorithm, char *compression_detail,
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 		pg_fatal("backup failed: %s",
 				 PQerrorMessage(conn));
-	if (PQntuples(res) != 1)
-		pg_fatal("no write-ahead log end position returned from server");
+	if (PQntuples(res) != 1 || PQnfields(res) < 1)
+		pg_fatal("could not get write-ahead log end position: got %d rows and %d fields, expected %d rows and %d or more fields",
+				 PQntuples(res), PQnfields(res), 1, 1);
 	strlcpy(xlogend, PQgetvalue(res, 0, 0), sizeof(xlogend));
 	if (verbose && includewal != NO_WAL)
 		pg_log_info("write-ahead log end point: %s", xlogend);

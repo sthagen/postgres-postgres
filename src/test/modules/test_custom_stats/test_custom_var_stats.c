@@ -18,6 +18,7 @@
 #include "storage/dsm_registry.h"
 #include "storage/fd.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
 #include "utils/pgstat_internal.h"
 
 PG_MODULE_MAGIC_EXT(
@@ -111,7 +112,27 @@ static void test_custom_stats_var_finish(PgStat_StatsFileOp status);
  *--------------------------------------------------------------------------
  */
 
-static const PgStat_KindInfo custom_stats = {
+/* Which variable-sized custom stats kind definition to register. */
+static char *test_custom_stats_kind = "test_custom_var_stats";
+
+static const PgStat_KindInfo custom_stats_own_hash = {
+	.name = "test_custom_var_stats_own_hash",
+	.fixed_amount = false,		/* variable number of entries */
+	.write_to_file = true,		/* persist across restarts */
+	.track_entry_count = true,	/* count active entries */
+	.accessed_across_databases = true,	/* global statistics */
+	.own_hash = true,			/* use dedicated dshash */
+	.shared_size = sizeof(PgStatShared_CustomVarEntry),
+	.shared_data_off = offsetof(PgStatShared_CustomVarEntry, stats),
+	.shared_data_len = sizeof(((PgStatShared_CustomVarEntry *) 0)->stats),
+	.pending_size = sizeof(PgStat_StatCustomVarEntry),
+	.flush_pending_cb = test_custom_stats_var_flush_pending_cb,
+	.to_serialized_data = test_custom_stats_var_to_serialized_data,
+	.from_serialized_data = test_custom_stats_var_from_serialized_data,
+	.finish = test_custom_stats_var_finish,
+};
+
+static const PgStat_KindInfo custom_stats_shared_hash = {
 	.name = "test_custom_var_stats",
 	.fixed_amount = false,		/* variable number of entries */
 	.write_to_file = true,		/* persist across restarts */
@@ -135,8 +156,27 @@ static const PgStat_KindInfo custom_stats = {
 void
 _PG_init(void)
 {
-	/* Register custom statistics kind */
-	pgstat_register_kind(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS, &custom_stats);
+	DefineCustomStringVariable("test_custom_var_stats.kind",
+							   "Sets the custom variable stats kind to register.",
+							   NULL,
+							   &test_custom_stats_kind,
+							   "test_custom_var_stats",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL, NULL, NULL);
+
+	if (strcmp(test_custom_stats_kind, custom_stats_shared_hash.name) == 0)
+		pgstat_register_kind(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS,
+							 &custom_stats_shared_hash);
+	else if (strcmp(test_custom_stats_kind, custom_stats_own_hash.name) == 0)
+		pgstat_register_kind(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS,
+							 &custom_stats_own_hash);
+	else
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid value for parameter \"%s\": \"%s\"",
+						"test_custom_var_stats.kind",
+						test_custom_stats_kind)));
 }
 
 /*--------------------------------------------------------------------------
@@ -596,6 +636,24 @@ test_custom_stats_var_update(PG_FUNCTION_ARGS)
 }
 
 /*
+ * test_custom_stats_var_match_entry
+ *		Match custom variable stats entries by objid
+ *
+ * Callback for pgstat_drop_matching_entries().  Verifies that it filters
+ * entries by kind before invoking the callback.
+ */
+static bool
+test_custom_stats_var_match_entry(PgStatShared_HashEntry *p, Datum match_data)
+{
+	if (p->key.kind != PGSTAT_KIND_TEST_CUSTOM_VAR_STATS)
+		elog(ERROR,
+			 "unexpected stats kind for custom stats match callback: %u",
+			 p->key.kind);
+
+	return p->key.objid == DatumGetUInt64(match_data);
+}
+
+/*
  * test_custom_stats_var_drop
  *		Remove custom statistic entry
  *
@@ -611,6 +669,67 @@ test_custom_stats_var_drop(PG_FUNCTION_ARGS)
 	if (!pgstat_drop_entry(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS, InvalidOid,
 						   PGSTAT_CUSTOM_VAR_STATS_IDX(stat_name), false))
 		pgstat_request_entry_refs_gc();
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * test_custom_stats_var_drop_matching
+ *		Remove custom statistic entry by matching objid
+ *
+ * Drops the named statistic using pgstat_drop_matching_entries().
+ */
+PG_FUNCTION_INFO_V1(test_custom_stats_var_drop_matching);
+Datum
+test_custom_stats_var_drop_matching(PG_FUNCTION_ARGS)
+{
+	char	   *stat_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	uint64		stat_idx = PGSTAT_CUSTOM_VAR_STATS_IDX(stat_name);
+
+	pgstat_drop_matching_entries(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS,
+								 test_custom_stats_var_match_entry,
+								 UInt64GetDatum(stat_idx));
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * test_custom_stats_var_match_kind
+ *		Match custom variable stats entries by kind
+ *
+ * Callback for pgstat_drop_matching_entries().
+ */
+static bool
+test_custom_stats_var_match_kind(PgStatShared_HashEntry *entry,
+								 Datum match_data)
+{
+	return entry->key.kind == PGSTAT_KIND_TEST_CUSTOM_VAR_STATS;
+}
+
+/*
+ * test_custom_stats_var_drop_all
+ *		Remove all custom statistic entries
+ */
+PG_FUNCTION_INFO_V1(test_custom_stats_var_drop_all);
+Datum
+test_custom_stats_var_drop_all(PG_FUNCTION_ARGS)
+{
+	pgstat_drop_matching_entries(PGSTAT_KIND_INVALID,
+								 test_custom_stats_var_match_kind,
+								 0);
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * test_custom_stats_var_reset
+ *		Reset all custom statistic entries
+ */
+PG_FUNCTION_INFO_V1(test_custom_stats_var_reset);
+Datum
+test_custom_stats_var_reset(PG_FUNCTION_ARGS)
+{
+	pgstat_reset_of_kind(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS);
 
 	PG_RETURN_VOID();
 }

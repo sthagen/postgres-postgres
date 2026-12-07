@@ -1204,6 +1204,23 @@
 
      <row>
       <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>attversion</structfield> <type>pg_lsn</type>
+      </para>
+      <para>
+       An attribute's version is set when the column is added and updated to a
+       larger value whenever the attribute's, or a preceding attribute's,
+       definition changes in a possibly incompatible way. It is used to detect
+       accesses to composite datums that are incompatible with the current
+       definition. The value is zero for attributes that are not versioned,
+       such as those of system catalogs and of relations without a row type,
+       or attributes of relations created in an earlier version that have been
+       migrated via <application>pg_upgrade</application> from a version that
+       did not maintain attribute versions.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
        <structfield>attndims</structfield> <type>int2</type>
       </para>
       <para>
@@ -1391,7 +1408,9 @@
        <structfield>attoptions</structfield> <type>text[]</type>
       </para>
       <para>
-       Attribute-level options, as <quote>keyword=value</quote> strings
+       Attribute-level options, as <quote>keyword=value</quote> strings. Can
+       also contain some internal options prefixed with
+       <literal>pg_</literal>, which cannot be set via DDL.
       </para></entry>
      </row>
 
@@ -8030,7 +8049,7 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
 
   <para>
    Access to the column <structfield>subconninfo</structfield> is revoked from
-   normal users, because it could contain plain-text passwords.
+   normal users, because it could contain cleartext passwords.
   </para>
 
   <table>
@@ -8228,6 +8247,32 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
       </para>
       <para>
        Foreign server to use for the connection string. Zero if <structfield>subconninfo</structfield> is nonnull.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>subconflictlogrelid</structfield> <type>oid</type>
+       (references <link linkend="catalog-pg-class"><structname>pg_class</structname></link>.<structfield>oid</structfield>)
+      </para>
+      <para>
+       OID of the subscription conflict log table created in the
+       <literal>pg_conflict</literal> namespace, or zero if
+       <link linkend="sql-createsubscription-params-with-conflict-log-destination"><literal>conflict_log_destination</literal></link>
+       is set to <literal>log</literal>.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>subconflictlogdest</structfield> <type>text</type>
+      </para>
+      <para>
+       The destination for conflict logging: <literal>log</literal> (server
+       log only), <literal>table</literal> (conflict log table only), or
+       <literal>all</literal> (both). See
+       <link linkend="sql-createsubscription-params-with-conflict-log-destination"><literal>conflict_log_destination</literal></link>
+       for details.
       </para></entry>
      </row>
 

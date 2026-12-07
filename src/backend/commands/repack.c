@@ -17,9 +17,10 @@
  * from being reserved), and accumulates the changes in a file.  Once the
  * initial copy is complete, we read the changes from the file and re-apply
  * them on the new heap.  Then we upgrade our ShareUpdateExclusiveLock to
- * AccessExclusiveLock and swap the relfilenodes.  This way, the time we hold
- * a strong lock on the table is much reduced, and the bloat is eliminated.
- *
+ * AccessExclusiveLock, decode and apply any remaining changes that occurred
+ * during the first re-apply pass, and swap the relfilenodes.  This way, the
+ * time we hold a strong lock on the table is much reduced, and the bloat
+ * is eliminated.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994-5, Regents of the University of California
@@ -212,7 +213,7 @@ static void rebuild_relation_finish_concurrent(Relation NewHeap, Relation OldHea
 											   Oid identIdx,
 											   TransactionId frozenXid,
 											   MultiXactId cutoffMulti);
-static List *build_new_indexes(Relation NewHeap, Relation OldHeap, List *OldIndexes);
+static List *build_new_indexes(Relation NewHeap, List *OldIndexes);
 static void copy_index_constraints(Relation old_index, Oid new_index_id,
 								   Oid new_heap_id);
 static void copy_attribute_defaults(Oid old_heap_oid, Oid new_heap_oid);
@@ -541,7 +542,7 @@ cluster_rel(RepackCommand cmd, Relation OldHeap, Oid indexOid,
 	 * possible for the toast relfilenode to change (e.g. because VACUUM FULL
 	 * or REPACK is run on it).  This would break concurrent repack's system
 	 * for skipping decoding changes in other tables -- see
-	 * change_useless_for_repack().
+	 * repack_filter_by_rlocator().
 	 */
 	if (concurrent && OidIsValid(OldHeap->rd_rel->reltoastrelid))
 		LockRelationOid(OldHeap->rd_rel->reltoastrelid, lmode);
@@ -595,7 +596,8 @@ cluster_rel(RepackCommand cmd, Relation OldHeap, Oid indexOid,
 				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 		/*- translator: first %s is name of a SQL command, eg. REPACK */
 				errmsg("cannot execute %s on a shared catalog",
-					   RepackCommandAsString(cmd)));
+					   cmd == REPACK_COMMAND_REPACK ? "REPACK ... USING INDEX" : "CLUSTER"),
+				errdetail("Marking an index as clustered on a shared catalog would only take effect in the current database."));
 
 	/*
 	 * The CONCURRENTLY case should have been rejected earlier because it does
@@ -2432,7 +2434,46 @@ get_tables_to_repack_partitioned(RepackStmt *stmt, Relation rel,
 	 * Do not lock the children until they're processed.  Note that we do hold
 	 * a lock on the parent partitioned table.
 	 */
-	inhoids = find_all_inheritors(relid, NoLock, NULL);
+	inhoids = find_all_inheritors(RelationGetRelid(rel), NoLock, NULL);
+
+	/*
+	 * Warn about foreign-table partitions, which have no local storage and
+	 * would otherwise be skipped silently.  This has to look at the table's
+	 * partition tree: when an index is specified, the walk below covers the
+	 * index's partition tree, which cannot contain foreign tables.  Check
+	 * privileges first, like VACUUM does, so that a user who may not process
+	 * the partition gets the permission warning instead.
+	 */
+	foreach_oid(tableoid, inhoids)
+	{
+		char	   *relname;
+
+		if (get_rel_relkind(tableoid) != RELKIND_FOREIGN_TABLE ||
+			!repack_is_permitted_for_relation(stmt->command, tableoid,
+											  GetUserId(), false))
+			continue;
+
+		/*
+		 * We don't hold a lock on the partition's immediate parent if it's
+		 * below the first level, so it may have been dropped concurrently.
+		 */
+		relname = get_rel_name(tableoid);
+		if (relname == NULL)
+			continue;
+
+		ereport(WARNING,
+		/*- translator: second %s is the name of a SQL command, eg. REPACK */
+				errmsg("skipping \"%s\" --- cannot execute %s on foreign tables",
+					   relname, RepackCommandAsString(stmt->command)));
+		pfree(relname);
+	}
+
+	if (rel_is_index)
+	{
+		list_free(inhoids);
+		inhoids = find_all_inheritors(relid, NoLock, NULL);
+	}
+
 	foreach_oid(child_oid, inhoids)
 	{
 		Oid			table_oid,
@@ -3421,7 +3462,7 @@ rebuild_relation_finish_concurrent(Relation NewHeap, Relation OldHeap,
 	 * are not necessarily dangerous, but can make user confused if the
 	 * changes they do get lost due to REPACK.)
 	 */
-	ind_oids_new = build_new_indexes(NewHeap, OldHeap, ind_oids_old);
+	ind_oids_new = build_new_indexes(NewHeap, ind_oids_old);
 
 	/*
 	 * The identity index in the new relation appears in the same relative
@@ -3591,17 +3632,17 @@ rebuild_relation_finish_concurrent(Relation NewHeap, Relation OldHeap,
 }
 
 /*
- * Build indexes on NewHeap according to those on OldHeap.
+ * Build indexes on NewHeap according to those on the old heap.
  *
- * OldIndexes is the list of index OIDs on OldHeap. The contained indexes end
- * up locked using ShareUpdateExclusiveLock.
+ * OldIndexes is the list of index OIDs on the old heap. The contained indexes
+ * end up locked using ShareUpdateExclusiveLock.
  *
  * A list of OIDs of the corresponding indexes created on NewHeap is
  * returned. The order of items does match, so we can use these arrays to swap
  * index storage.
  */
 static List *
-build_new_indexes(Relation NewHeap, Relation OldHeap, List *OldIndexes)
+build_new_indexes(Relation NewHeap, List *OldIndexes)
 {
 	List	   *result = NIL;
 
@@ -3612,7 +3653,8 @@ build_new_indexes(Relation NewHeap, Relation OldHeap, List *OldIndexes)
 	{
 		Oid			newindex;
 		char	   *newName;
-		Relation	ind;
+		Relation	ind,
+					newind;
 
 		ind = index_open(oldindex, ShareUpdateExclusiveLock);
 
@@ -3621,10 +3663,28 @@ build_new_indexes(Relation NewHeap, Relation OldHeap, List *OldIndexes)
 									 "repacknew",
 									 get_rel_namespace(ind->rd_index->indrelid),
 									 false);
-		newindex = index_create_copy(NewHeap, INDEX_CREATE_SUPPRESS_PROGRESS,
+
+		/*
+		 * Create catalog entries for the new index by copying from the
+		 * original index, without building it; then create catalog entries
+		 * for the constraints associated with the index, if any.  Only then
+		 * can we open the new index and build it.  This is necessary in case
+		 * a parallel build is chosen and the index is backing an exclusion
+		 * constraint.
+		 */
+		newindex = index_create_copy(NewHeap,
+									 INDEX_CREATE_SKIP_BUILD |
+									 INDEX_CREATE_SUPPRESS_PROGRESS,
 									 oldindex, ind->rd_rel->reltablespace,
 									 newName);
 		copy_index_constraints(ind, newindex, RelationGetRelid(NewHeap));
+
+		/* index_create_copy() already got lock */
+		newind = index_open(newindex, NoLock);
+		index_build(NewHeap, newind, BuildIndexInfo(newind), false, true,
+					false);
+		index_close(newind, NoLock);
+
 		result = lappend_oid(result, newindex);
 
 		index_close(ind, NoLock);
@@ -3639,9 +3699,9 @@ build_new_indexes(Relation NewHeap, Relation OldHeap, List *OldIndexes)
  * Create a transient copy of a constraint -- supported by a transient
  * copy of the index that supports the original constraint.
  *
- * When repacking a table that contains exclusion constraints, the executor
- * relies on these constraints being properly catalogued.  These copies are
- * to support that.
+ * When repacking a table that contains exclusion constraints, parallel index
+ * builds and the executor rely on these constraints being properly
+ * catalogued.  These copies are to support that.
  *
  * We don't need the constraints for anything else (the original constraints
  * will be there once repack completes), so we add pg_depend entries so that
@@ -3813,6 +3873,7 @@ start_repack_decoding_worker(Oid relid)
 	DecodingWorkerShared *shared;
 	shm_mq	   *mq;
 	BackgroundWorker bgw;
+	int			reported_phase = 0;
 
 	decoding_worker = palloc0_object(DecodingWorker);
 
@@ -3823,6 +3884,7 @@ start_repack_decoding_worker(Oid relid)
 
 	shared = (DecodingWorkerShared *) dsm_segment_address(decoding_worker->seg);
 	shared->initialized = false;
+	shared->setup_phase = 0;
 	shared->lsn_upto = InvalidXLogRecPtr;
 	shared->done = false;
 	SharedFileSetInit(&shared->sfs, decoding_worker->seg);
@@ -3840,9 +3902,13 @@ start_repack_decoding_worker(Oid relid)
 	shared->backend_pid = MyProcPid;
 	shared->backend_proc_number = MyProcNumber;
 
-	/* Transmit our timeouts to the worker too */
+	/*
+	 * Transmit any relevant settings to the worker too.  These would override
+	 * any role- or database-level configuration with that from this session.
+	 */
 	shared->lock_timeout = LockTimeout;
 	shared->transaction_timeout = TransactionTimeout;
+	shared->temp_file_limit = temp_file_limit;
 
 	mq = shm_mq_create((char *) BUFFERALIGN(shared->error_queue),
 					   REPACK_ERROR_QUEUE_SIZE);
@@ -3888,15 +3954,25 @@ start_repack_decoding_worker(Oid relid)
 	 * for any reason, otherwise the worker might end up in a deadlock,
 	 * waiting for the caller's transaction to end. Therefore wait here until
 	 * the worker indicates that it has the logical decoding initialized.
+	 * While waiting, report the phase the worker asks us to report.
 	 */
 	ConditionVariablePrepareToSleep(&shared->cv);
 	for (;;)
 	{
 		bool		initialized;
+		int			setup_phase;
 
 		SpinLockAcquire(&shared->mutex);
 		initialized = shared->initialized;
+		setup_phase = shared->setup_phase;
 		SpinLockRelease(&shared->mutex);
+
+		/* Report each phase once. */
+		if (setup_phase != reported_phase)
+		{
+			pgstat_progress_update_param(PROGRESS_REPACK_PHASE, setup_phase);
+			reported_phase = setup_phase;
+		}
 
 		if (initialized)
 			break;

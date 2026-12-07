@@ -19,6 +19,7 @@
 #include "access/xlog_internal.h"
 #include "access/xlogutils.h"
 #include "access/xlogwait.h"
+#include "commands/progress.h"
 #include "commands/repack.h"
 #include "commands/repack_internal.h"
 #include "libpq/libpq.h"
@@ -26,6 +27,7 @@
 #include "replication/snapbuild.h"
 #include "storage/ipc.h"
 #include "storage/proc.h"
+#include "storage/procsignal.h"
 #include "tcop/tcopprot.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -33,7 +35,10 @@
 #define PGREPACK_PLUGIN   "pgrepack"
 
 static void RepackWorkerShutdown(int code, Datum arg);
-static LogicalDecodingContext *repack_setup_logical_decoding(Oid relid);
+static void set_repack_worker_setup_phase(DecodingWorkerShared *shared,
+										  int setup_phase);
+static LogicalDecodingContext *repack_setup_logical_decoding(Oid relid,
+															 DecodingWorkerShared *shared);
 static void repack_cleanup_logical_decoding(LogicalDecodingContext *ctx);
 static void export_initial_snapshot(Snapshot snapshot,
 									DecodingWorkerShared *shared);
@@ -45,13 +50,6 @@ static bool am_repack_worker = false;
 
 /* The WAL segment being decoded. */
 static XLogSegNo repack_current_segment = 0;
-
-/*
- * Keep track of the table we're processing, to skip logical decoding of data
- * from other relations.
- */
-static RelFileLocator repacked_rel_locator = {.relNumber = InvalidOid};
-static RelFileLocator repacked_rel_toast_locator = {.relNumber = InvalidOid};
 
 
 /* REPACK decoding worker entry point */
@@ -111,11 +109,13 @@ RepackWorkerMain(Datum main_arg)
 											  BGWORKER_BYPASS_ALLOWCONN |
 											  BGWORKER_BYPASS_ROLELOGINCHECK);
 
-	/* Adopt the steering backend's relevant timeouts. */
+	/* Adopt the steering backend's relevant settings. */
 	snprintf(buf, sizeof(buf), "%d", shared->lock_timeout);
 	SetConfigOption("lock_timeout", buf, PGC_SUSET, PGC_S_OVERRIDE);
 	snprintf(buf, sizeof(buf), "%d", shared->transaction_timeout);
 	SetConfigOption("transaction_timeout", buf, PGC_SUSET, PGC_S_OVERRIDE);
+	snprintf(buf, sizeof(buf), "%d", shared->temp_file_limit);
+	SetConfigOption("temp_file_limit", buf, PGC_SUSET, PGC_S_OVERRIDE);
 
 	/*
 	 * Transaction is needed to open relation, and it also provides us with a
@@ -139,7 +139,7 @@ RepackWorkerMain(Datum main_arg)
 	/*
 	 * Prepare to capture the concurrent data changes ourselves.
 	 */
-	decoding_ctx = repack_setup_logical_decoding(shared->relid);
+	decoding_ctx = repack_setup_logical_decoding(shared->relid, shared);
 
 	/* Announce that we're ready. */
 	SpinLockAcquire(&shared->mutex);
@@ -213,6 +213,19 @@ AmRepackWorker(void)
 }
 
 /*
+ * Tell the backend running REPACK which progress phase to report while we
+ * initialize the decoding.
+ */
+static void
+set_repack_worker_setup_phase(DecodingWorkerShared *shared, int setup_phase)
+{
+	SpinLockAcquire(&shared->mutex);
+	shared->setup_phase = setup_phase;
+	SpinLockRelease(&shared->mutex);
+	ConditionVariableSignal(&shared->cv);
+}
+
+/*
  * This function is much like pg_create_logical_replication_slot() except that
  * the new slot is neither released (if anyone else could read changes from
  * our slot, we could miss changes other backends do while we copy the
@@ -220,7 +233,7 @@ AmRepackWorker(void)
  * crash by restarting all the work from scratch).
  */
 static LogicalDecodingContext *
-repack_setup_logical_decoding(Oid relid)
+repack_setup_logical_decoding(Oid relid, DecodingWorkerShared *shared)
 {
 	Relation	rel;
 	Oid			toastrelid;
@@ -228,6 +241,8 @@ repack_setup_logical_decoding(Oid relid)
 	char		slotname[NAMEDATALEN];
 	RepackDecodingState *dstate;
 	MemoryContext oldcxt;
+	RelFileLocator repacked_rel_locator,
+				repacked_rel_toast_locator;
 
 	/*
 	 * REPACK CONCURRENTLY is not allowed in a transaction block, so this
@@ -249,6 +264,8 @@ repack_setup_logical_decoding(Oid relid)
 	snprintf(slotname, NAMEDATALEN, "pg_repack_%d", MyProcPid);
 	ReplicationSlotCreate(slotname, true, RS_TEMPORARY, false, true,
 						  false, false);
+	set_repack_worker_setup_phase(shared,
+								  PROGRESS_REPACK_PHASE_ENABLE_LOGICAL_DECODING);
 	EnsureLogicalDecodingEnabled();
 
 	/*
@@ -270,7 +287,12 @@ repack_setup_logical_decoding(Oid relid)
 		repacked_rel_toast_locator = toastrel->rd_locator;
 		table_close(toastrel, AccessShareLock);
 	}
+	else
+		repacked_rel_toast_locator.relNumber = InvalidOid;
 	table_close(rel, AccessShareLock);
+
+	set_repack_worker_setup_phase(shared,
+								  PROGRESS_REPACK_PHASE_INIT_LOGICAL_DECODING);
 
 	/*
 	 * Set up our logical decoding context.  We initially use the blocking
@@ -292,6 +314,8 @@ repack_setup_logical_decoding(Oid relid)
 	dstate->relid = relid;
 	dstate->worker_cxt = CurrentMemoryContext;
 	dstate->worker_resowner = CurrentResourceOwner;
+	dstate->rel_locator = repacked_rel_locator;
+	dstate->rel_toast_locator = repacked_rel_toast_locator;
 
 	/* We don't have control on fast_forward, but verify it's sane */
 	Assert(!ctx->fast_forward);
@@ -521,47 +545,4 @@ decode_concurrent_changes(LogicalDecodingContext *ctx,
 	ConditionVariableSignal(&shared->cv);
 
 	return done;
-}
-
-/*
- * Does the WAL record contain a data change that this backend does not need
- * to decode on behalf of REPACK (CONCURRENTLY)?
- */
-bool
-change_useless_for_repack(XLogRecordBuffer *buf)
-{
-	XLogReaderState *r = buf->record;
-	RelFileLocator locator;
-
-	/* TOAST locator should not be set unless the main is. */
-	Assert(!OidIsValid(repacked_rel_toast_locator.relNumber) ||
-		   OidIsValid(repacked_rel_locator.relNumber));
-
-	/*
-	 * Backends not involved in REPACK (CONCURRENTLY) should not do the
-	 * filtering.
-	 */
-	if (!OidIsValid(repacked_rel_locator.relNumber))
-		return false;
-
-	/*
-	 * If the record does not contain the block 0, it's probably not INSERT /
-	 * UPDATE / DELETE. In any case, we do not have enough information to
-	 * filter the change out.
-	 */
-	if (!XLogRecGetBlockTagExtended(r, 0, &locator, NULL, NULL, NULL))
-		return false;
-
-	/*
-	 * Decode the change if it belongs to the table we are repacking, or if it
-	 * belongs to its TOAST relation.
-	 */
-	if (RelFileLocatorEquals(locator, repacked_rel_locator))
-		return false;
-	if (OidIsValid(repacked_rel_toast_locator.relNumber) &&
-		RelFileLocatorEquals(locator, repacked_rel_toast_locator))
-		return false;
-
-	/* Filter out changes of other tables. */
-	return true;
 }

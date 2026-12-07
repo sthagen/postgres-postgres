@@ -528,6 +528,19 @@ ProcessClientReadInterrupt(bool blocked)
 		/* Process notify interrupts, if any */
 		if (notifyInterruptPending)
 			ProcessNotifyInterrupt(true);
+
+		/*
+		 * Processing a catchup or notify interrupt can run a transaction.  If
+		 * the idle stats update timeout fired while we were in it,
+		 * ProcessInterrupts() did not report the stats because we were not
+		 * fully idle, but it did clear InterruptPending.  Process the timeout
+		 * now if that happened.
+		 */
+		if (IdleStatsUpdateTimeoutPending)
+		{
+			InterruptPending = true;
+			CHECK_FOR_INTERRUPTS();
+		}
 	}
 	else if (ProcDiePending)
 	{
@@ -1793,6 +1806,8 @@ exec_bind_message(StringInfo input_message)
 	else
 		portal = CreatePortal(portal_name, false, false);
 
+	INJECTION_POINT("bind-portal-created", NULL);
+
 	/*
 	 * Prepare to copy stuff into the portal's memory context.  We do all this
 	 * copying first, because it could possibly fail (out-of-memory) and we
@@ -2065,6 +2080,8 @@ exec_bind_message(StringInfo input_message)
 					  psrc->commandTag,
 					  cplan->stmt_list,
 					  cplan);
+
+	INJECTION_POINT("bind-portal-defined", NULL);
 
 	/* Portal is defined, set the plan ID based on its contents. */
 	foreach(lc, portal->stmts)
@@ -3681,10 +3698,15 @@ ProcessInterrupts(void)
 
 	/*
 	 * If there are pending stats updates and we currently are truly idle
-	 * (matching the conditions in PostgresMain(), report stats now.
+	 * (matching the conditions in PostgresMain()), report stats now.
+	 *
+	 * Note that a backend that's waiting for a command can briefly start a
+	 * transaction to process a sinval catchup or notify interrupt, see
+	 * ProcessClientReadInterrupt().  We must not report stats in the middle
+	 * of that, not even while the transaction is being started.
 	 */
 	if (IdleStatsUpdateTimeoutPending &&
-		DoingCommandRead && !IsTransactionOrTransactionBlock())
+		DoingCommandRead && IsCompletelyOutOfTransaction())
 	{
 		IdleStatsUpdateTimeoutPending = false;
 		pgstat_report_stat(true);
@@ -4422,13 +4444,6 @@ PostgresMain(const char *dbname, const char *username)
 		pqsignal(SIGUSR1, procsignal_sigusr1_handler);
 		pqsignal(SIGUSR2, PG_SIG_IGN);
 		pqsignal(SIGFPE, FloatExceptionHandler);
-
-		/*
-		 * Reset some signals that are accepted by postmaster but not by
-		 * backend
-		 */
-		pqsignal(SIGCHLD, PG_SIG_DFL);	/* system() requires this on some
-										 * platforms */
 	}
 
 	/* Early initialization */

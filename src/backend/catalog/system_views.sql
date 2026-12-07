@@ -1290,6 +1290,7 @@ CREATE VIEW pg_stat_kind_info AS
         k.fixed_amount,
         k.accessed_across_databases,
         k.write_to_file,
+        k.own_hash,
         k.entry_count
     FROM pg_stat_get_kind_info() k;
 
@@ -1379,6 +1380,8 @@ CREATE VIEW pg_stat_progress_repack AS
                       WHEN 6 THEN 'swapping relation files'
                       WHEN 7 THEN 'rebuilding index'
                       WHEN 8 THEN 'performing final cleanup'
+                      WHEN 9 THEN 'enabling logical decoding'
+                      WHEN 10 THEN 'initializing logical decoding'
                       END AS phase,
         CAST(S.param3 AS oid) AS repack_index_relid,
         S.param4 AS heap_tuples_scanned,

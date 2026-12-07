@@ -1850,6 +1850,7 @@ WALReadFromBuffers(char *dstbuf, XLogRecPtr startptr, Size count,
 	XLogRecPtr	recptr = startptr;
 	XLogRecPtr	inserted;
 	Size		nbytes = count;
+	uint32		npages = 0;
 
 	if (RecoveryInProgress() || tli != GetWALInsertionTimeLine())
 		return 0;
@@ -1940,9 +1941,14 @@ WALReadFromBuffers(char *dstbuf, XLogRecPtr startptr, Size count,
 		pdst += npagebytes;
 		recptr += npagebytes;
 		nbytes -= npagebytes;
+		npages++;
 	}
 
 	Assert(pdst - dstbuf <= count);
+
+	/* Report the pages read from the WAL buffers. */
+	if (npages > 0)
+		pgstat_count_io_op(IOOBJECT_WAL, IOCONTEXT_NORMAL, IOOP_HIT, npages, 0);
 
 	return pdst - dstbuf;
 }
@@ -6260,7 +6266,7 @@ StartupXLOG(void)
 	 * checkpoint the same way a restartpoint horizon can.
 	 *
 	 * Never adopt over a state over the watermark or a node-local
-	 * pg_checksums change, it generats no WAL so nothing in the replayed WAL
+	 * pg_checksums change, it generates no WAL so nothing in the replayed WAL
 	 * could restore it once overwritten.  Otherwise, even a watermark above
 	 * the redo point must not prevent adoption.  A primary backup copies
 	 * pg_control after the relation files, which may still contain pages

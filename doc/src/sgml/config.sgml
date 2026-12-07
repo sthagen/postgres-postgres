@@ -1587,7 +1587,7 @@ include_dir 'conf.d'
       </term>
       <listitem>
        <para>
-        Specifies the named group to use for <acronym>TLS</acronym> key
+        Specifies the named group(s) to use for <acronym>TLS</acronym> key
         exchange.  It needs to be supported by all clients that
         connect.  Multiple groups can be specified by using a colon-separated
         list.  It does not need to match the key type used by the server
@@ -1687,11 +1687,15 @@ include_dir 'conf.d'
        <para>
         Specifies the name of the file containing Diffie-Hellman parameters
         used for so-called ephemeral DH family of SSL ciphers. The default is
-        empty, in which case compiled-in default DH parameters used. Using
-        custom DH parameters reduces the exposure if an attacker manages to
-        crack the well-known compiled-in DH parameters. You can create your own
-        DH parameters file with the command
-        <command>openssl dhparam -out dhparams.pem 2048</command>.
+        empty, in which case the SSL library selects well-known DH parameters
+        that are consistent with the size of the key associated with the
+        server's certificate.  The default approach is preferred; this
+        parameter is obsolescent.
+       </para>
+
+       <para>
+        This mechanism only affects TLS 1.2 and below.  See <xref
+        linkend="guc-ssl-groups"/> for a similar mechanism for TLS 1.3.
        </para>
 
        <para>
@@ -4874,6 +4878,8 @@ restore_command = 'copy "C:\\server\\archivedir\\%f" "%p"'  # Windows
          restriction. The default is <literal>'pgoutput, test_decoding'</literal>,
          which are the two logical output plugins included in the standard
          <productname>PostgreSQL</productname> distribution.
+         (<xref linkend="guc-output-plugin-libraries-builtins"/> documents the
+         behavior of the system if they are removed from this list.)
         </para>
         <para>
          The format is a comma-separated list of library names, where each name
@@ -4912,6 +4918,45 @@ HINT:  If it is safe for all REPLICATION users to use this library as an output 
 </programlisting>
          </para>
         </note>
+
+        <table id="guc-output-plugin-libraries-builtins">
+         <title>Plugins Allowed by Default</title>
+         <tgroup cols="2">
+          <colspec colname="col1" colwidth="1*"/>
+          <colspec colname="col2" colwidth="2*"/>
+          <thead>
+           <row>
+            <entry>Plugin</entry>
+            <entry>Description</entry>
+           </row>
+          </thead>
+
+          <tbody>
+           <row>
+            <entry><xref linkend="logicaldecoding-pgoutput"/></entry>
+            <entry>
+             Core plugin for logical replication. Removing <literal>pgoutput</literal>
+             from <literal>output_plugin_libraries</literal> will cause future
+             subscription connections, and maintenance of the replication slots
+             for subscriptions, to fail with an error. (Beware that existing
+             replication tools may not degrade gracefully if the server is
+             configured in this way.)
+            </entry>
+           </row>
+           <row>
+            <entry><xref linkend="test-decoding"/></entry>
+            <entry>
+             Decodes the WAL stream into a human-readable text representation.
+             <xref linkend="app-pgrecvlogical"/> uses this plugin by default, so
+             removing it from <literal>output_plugin_libraries</literal> will
+             prevent the use of that utility unless a replacement plugin is
+             installed and explicitly selected with
+             <link linkend="app-pgrecvlogical-option-plugin"><literal>--plugin</literal></link>.
+            </entry>
+           </row>
+          </tbody>
+         </tgroup>
+        </table>
        </listitem>
       </varlistentry>
 
@@ -5858,6 +5903,20 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
        <para>
         Enables or disables the query planner's use of async-aware
         append plan types. The default is <literal>on</literal>.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-enable-async-merge-append" xreflabel="enable_async_merge_append">
+      <term><varname>enable_async_merge_append</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>enable_async_merge_append</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables or disables the query planner's use of async-aware
+        merge-append plan types. The default is <literal>on</literal>.
        </para>
       </listitem>
      </varlistentry>
@@ -7736,7 +7795,10 @@ local0.*    /var/log/postgresql
          operation. The default is 10 seconds. A setting of <literal>0</literal>
          disables the feature.  If this value is specified without units,
          it is taken as milliseconds.  This setting is applied separately to
-         each operation.
+         each operation, such as WAL replay, syncing the data directory,
+         and resetting unlogged relations.  WAL replay progress is not
+         reported in standby mode, but may be reported during crash recovery
+         before entering standby mode.
          This parameter can only be set in the <filename>postgresql.conf</filename>
          file or on the server command line.
         </para>
@@ -8605,7 +8667,7 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
         </para>
         <para>
          Logged statements might reveal sensitive data and even contain
-         plaintext passwords.
+         cleartext passwords.
         </para>
        </note>
       </listitem>
@@ -9858,7 +9920,12 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
          per-autovacuum worker equivalent of the <literal>PARALLEL</literal>
          option of the <link linkend="sql-vacuum"><command>VACUUM</command></link>
          command. Setting this value to 0 disables parallel vacuum during autovacuum.
-         The default is 0.
+         The default is 0.  This parameter can only be set in the
+         <filename>postgresql.conf</filename> file or on the server command
+         line; but the setting can be reduced for individual tables by
+         changing the
+         <link linkend="reloption-autovacuum-parallel-workers">corresponding
+         table storage parameter</link>.
         </para>
        </listitem>
      </varlistentry>
@@ -10007,7 +10074,16 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
        delay is calculated as <varname>vacuum_cost_delay</varname> *
        <varname>accumulated_balance</varname> /
        <varname>vacuum_cost_limit</varname> with a maximum of
-       <varname>vacuum_cost_delay</varname> * 4.
+       <varname>vacuum_cost_delay</varname> * 4 for a non-parallel vacuum.
+       For <xref linkend="parallel-vacuum"/>, each process
+       uses a share of the limit, so the delay is calculated as
+       <varname>vacuum_cost_delay</varname> *
+       <varname>accumulated_balance</varname> *
+       <varname>active_processes</varname> /
+       <varname>vacuum_cost_limit</varname> with a maximum of
+       <varname>vacuum_cost_delay</varname> * 4 *
+       <varname>active_processes</varname>, and never more than one second
+       at once.
       </para>
      </note>
     </sect2>
@@ -10249,10 +10325,7 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
        </para>
 
        <para>
-        This parameter can only be set in the
-        <filename>postgresql.conf</filename> file or on the server command
-        line; but the setting can be overridden for individual tables by
-        changing the
+        The setting can be overridden for individual tables by changing the
         <link linkend="reloption-vacuum-max-eager-freeze-failure-rate">
         corresponding table storage parameter</link>.
         For more information on tuning vacuum's freezing behavior,
@@ -11698,21 +11771,24 @@ dynamic_library_path = 'C:\tools\postgresql;H:\my_project\lib;$libdir'
         A path to search for extensions, specifically extension control files
         (<filename><replaceable>name</replaceable>.control</filename>).  The
         remaining extension script and secondary control files are then loaded
-        from the same directory where the primary control file was found.
+        from the same directory where the primary control file was found,
+        unless the primary control file specifies a different
+        <literal>directory</literal>.
         See <xref linkend="extend-extensions-files"/> for details.
        </para>
 
        <para>
         The value for <varname>extension_control_path</varname> must be a
         list of absolute directory paths separated by colons (or semi-colons
-        on Windows).  If a list element starts
-        with the special string <literal>$system</literal>, the
+        on Windows).  If a list element is
+        the special string <literal>$system</literal>, the
         compiled-in <productname>PostgreSQL</productname> extension
         directory is substituted for <literal>$system</literal>; this
         is where the extensions provided by the standard
         <productname>PostgreSQL</productname> distribution are installed.
-        (Use <literal>pg_config --sharedir</literal> to find out the name of
-        this directory.) For example:
+        (This is the <filename>extension</filename> subdirectory of the
+        directory shown by <literal>pg_config --sharedir</literal>.)
+        For example:
 <programlisting>
 extension_control_path = '/usr/local/share/postgresql:/home/my_project/share:$system'
 </programlisting>
@@ -11724,7 +11800,9 @@ extension_control_path = 'C:\tools\postgresql;H:\my_project\share;$system'
         subdirectory <filename>extension</filename> which will contain the
         <filename>.control</filename> and <filename>.sql</filename> files; the
         <filename>extension</filename> suffix is automatically appended to
-        each path element.
+        each path element other than <literal>$system</literal>.
+        <literal>$system</literal> cannot be combined with other path
+        components, as in <literal>$system/foo</literal>.
        </para>
 
        <para>
@@ -13301,6 +13379,32 @@ LOG:  CleanUpLock: deleting: lock(0xb7acd844) id(24688,24696,0,0,0,1)
         present in the table if the block header is still sane. If the header is
         corrupt an error will be reported even if this option is enabled. The
         default setting is <literal>off</literal>.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+    <varlistentry id="guc-composite-type-mismatch" xreflabel="composite_type_mismatch">
+      <term><varname>composite_type_mismatch</varname> (<type>enum</type>)
+      <indexterm>
+       <primary><varname>composite_type_mismatch</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Reading a composite value whose row type was altered in an
+        incompatible way after the value was created normally causes
+        <productname>PostgreSQL</productname> to report an error.
+        This parameter controls that behavior.  With the default,
+        <literal>error</literal>, an error is reported, aborting the current
+        transaction.  With <literal>warn</literal>, the system warns about
+        mismatches but allows execution to continue.  With
+        <literal>disabled</literal>, the check is not performed at all.
+       </para>
+       <para>
+        Settings other than <literal>error</literal> may <emphasis>cause
+        crashes, wrong results, or other serious problems</emphasis>.
         Only superusers and users with the appropriate <literal>SET</literal>
         privilege can change this setting.
        </para>

@@ -374,6 +374,7 @@ remove_useless_groupby_columns(PlannerInfo *root)
 	Bitmapset **groupbyattnos;
 	List	  **groupbycols;
 	Bitmapset **surplusvars;
+	Relids		nullable_relids = NULL;
 	bool		tryremove = false;
 	ListCell   *lc;
 	int			relid;
@@ -419,6 +420,10 @@ remove_useless_groupby_columns(PlannerInfo *root)
 		/* OK, remember we have this Var */
 		relid = var->varno;
 		Assert(relid <= list_length(parse->rtable));
+
+		/* Remember rels whose GROUP BY Vars can be nulled by an outer join */
+		if (!bms_is_empty(var->varnullingrels))
+			nullable_relids = bms_add_member(nullable_relids, relid);
 
 		/*
 		 * If this isn't the first column for this relation then we now have
@@ -517,9 +522,12 @@ remove_useless_groupby_columns(PlannerInfo *root)
 				 * can relax this check when the index is defined with NULLS
 				 * NOT DISTINCT as there can only be 1 NULL row, therefore
 				 * functional dependency on the unique columns is maintained,
-				 * despite the NULL.
+				 * despite the NULL.  That doesn't hold if the rel is nullable
+				 * by an outer join, though, as null-extended rows would be
+				 * conflated with that NULL row.
 				 */
-				if (!index->nullsnotdistinct &&
+				if ((!index->nullsnotdistinct ||
+					 bms_is_member(relid, nullable_relids)) &&
 					!bms_is_member(indkey_attno, rel->notnullattnums))
 				{
 					index_check_ok = false;
@@ -1223,8 +1231,20 @@ create_lateral_join_info(PlannerInfo *root)
 				PlaceHolderInfo *phinfo = find_placeholder_info(root, phv);
 
 				found_laterals = true;
-				lateral_relids = bms_add_members(lateral_relids,
-												 phinfo->ph_eval_at);
+
+				/*
+				 * A subquery needs the PHV as a whole, so any outer joins in
+				 * its ph_eval_at must be formed first.  Other rels can
+				 * compute the PHV's expression themselves, so they need only
+				 * the baserels.
+				 */
+				if (brel->rtekind == RTE_SUBQUERY)
+					lateral_relids = bms_add_members(lateral_relids,
+													 phinfo->ph_eval_at);
+				else
+					lateral_relids = bms_add_members(lateral_relids,
+													 bms_intersect(phinfo->ph_eval_at,
+																   root->all_baserels));
 			}
 			else
 				Assert(false);
@@ -1635,19 +1655,16 @@ deconstruct_recurse(PlannerInfo *root, Node *jtnode,
 									child_domain->jd_relids);
 				jtitem->qualscope = bms_union(left_item->qualscope,
 											  right_item->qualscope);
-				/* caution: ANTI join derived from SEMI will lack rtindex */
-				if (j->rtindex != 0)
-				{
-					parent_domain->jd_relids =
-						bms_add_member(parent_domain->jd_relids,
-									   j->rtindex);
-					jtitem->qualscope = bms_add_member(jtitem->qualscope,
+				Assert(j->rtindex != 0);
+				parent_domain->jd_relids =
+					bms_add_member(parent_domain->jd_relids,
+								   j->rtindex);
+				jtitem->qualscope = bms_add_member(jtitem->qualscope,
+												   j->rtindex);
+				root->outer_join_rels = bms_add_member(root->outer_join_rels,
 													   j->rtindex);
-					root->outer_join_rels = bms_add_member(root->outer_join_rels,
-														   j->rtindex);
-					mark_rels_nulled_by_join(root, j->rtindex,
-											 right_item->qualscope);
-				}
+				mark_rels_nulled_by_join(root, j->rtindex,
+										 right_item->qualscope);
 				jtitem->inner_join_rels = bms_union(left_item->inner_join_rels,
 													right_item->inner_join_rels);
 				jtitem->left_rels = left_item->qualscope;
@@ -2116,6 +2133,13 @@ make_outerjoininfo(PlannerInfo *root,
 	 * rel's columns are all NULL?
 	 */
 	strict_relids = find_nonnullable_rels((Node *) clause);
+
+	/*
+	 * find_nonnullable_rels looks inside PlaceHolderVars, so it can report
+	 * rels that the clause references only laterally.  Ignore those, since
+	 * like clause_relids we treat a PHV as computed at its ph_eval_at.
+	 */
+	strict_relids = bms_int_members(strict_relids, clause_relids);
 
 	/* Remember whether the clause is strict for any LHS relations */
 	sjinfo->lhs_strict = bms_overlap(strict_relids, left_rels);
@@ -3160,10 +3184,9 @@ distribute_qual_to_rels(PlannerInfo *root, Node *clause,
 	 *
 	 * If it is a full outer-join qualification, we add it to
 	 * root->full_join_clauses.  (Ideally we'd discard cases that aren't
-	 * leftvar = rightvar, as we do for left/right joins, but this routine
-	 * doesn't have the info needed to do that; and the current usage of the
-	 * full_join_clauses list doesn't require that, so it's not currently
-	 * worth complicating this routine's API to make it possible.)
+	 * leftvar = rightvar, as we do for left/right joins, but we leave that to
+	 * reconsider_full_join_clause(), which has to work out which side of the
+	 * join each operand comes from anyway.)
 	 *
 	 * If none of the above hold, pass it off to
 	 * distribute_restrictinfo_to_rels().
@@ -4024,12 +4047,25 @@ check_hashjoinable(RestrictInfo *restrictinfo)
  *	  If the restrictinfo's clause is suitable to be used for a Memoize node,
  *	  set the left_hasheqoperator and right_hasheqoperator to the hash equality
  *	  operator that will be needed during caching.
+ *
+ * When the clause is hashjoinable, the cache must use the same notion of
+ * equality as the join operator, as the type's default equality operator
+ * could consider values equal that the join operator does not.  If both
+ * inputs are of the same type, we can just use the join operator itself;
+ * otherwise we look up the same-type equality operators in the join
+ * operator's hash opfamily, and if there are none, Memoize won't be used.
+ * When the clause is not hashjoinable, we use the type's default equality
+ * operator and Memoize uses binary mode.
+ *
+ * Note: check_hashjoinable() must be called on the given RestrictInfo before
+ * calling this function.
  */
 static void
 check_memoizable(RestrictInfo *restrictinfo)
 {
 	TypeCacheEntry *typentry;
 	Expr	   *clause = restrictinfo->clause;
+	Oid			hashop = restrictinfo->hashjoinoperator;
 	Oid			lefttype;
 	Oid			righttype;
 
@@ -4041,23 +4077,37 @@ check_memoizable(RestrictInfo *restrictinfo)
 		return;
 
 	lefttype = exprType(linitial(((OpExpr *) clause)->args));
-
-	typentry = lookup_type_cache(lefttype, TYPECACHE_HASH_PROC |
-								 TYPECACHE_EQ_OPR);
-
-	if (OidIsValid(typentry->hash_proc) && OidIsValid(typentry->eq_opr))
-		restrictinfo->left_hasheqoperator = typentry->eq_opr;
-
 	righttype = exprType(lsecond(((OpExpr *) clause)->args));
 
-	/*
-	 * Lookup the right type, unless it's the same as the left type, in which
-	 * case typentry is already pointing to the required TypeCacheEntry.
-	 */
-	if (lefttype != righttype)
-		typentry = lookup_type_cache(righttype, TYPECACHE_HASH_PROC |
+	if (OidIsValid(hashop))
+	{
+		if (lefttype == righttype)
+			restrictinfo->left_hasheqoperator =
+				restrictinfo->right_hasheqoperator = hashop;
+		else
+			(void) get_compatible_hash_operators(restrictinfo->hashjoinoperator,
+												 &restrictinfo->left_hasheqoperator,
+												 &restrictinfo->right_hasheqoperator);
+	}
+	else
+	{
+		/* No hashjoinoperator.  Memoize will use binary mode. */
+		typentry = lookup_type_cache(lefttype, TYPECACHE_HASH_PROC |
 									 TYPECACHE_EQ_OPR);
 
-	if (OidIsValid(typentry->hash_proc) && OidIsValid(typentry->eq_opr))
-		restrictinfo->right_hasheqoperator = typentry->eq_opr;
+		if (OidIsValid(typentry->hash_proc) && OidIsValid(typentry->eq_opr))
+			restrictinfo->left_hasheqoperator = typentry->eq_opr;
+
+		/*
+		 * Lookup the right type, unless it's the same as the left type, in
+		 * which case typentry is already pointing to the required
+		 * TypeCacheEntry.
+		 */
+		if (lefttype != righttype)
+			typentry = lookup_type_cache(righttype, TYPECACHE_HASH_PROC |
+										 TYPECACHE_EQ_OPR);
+
+		if (OidIsValid(typentry->hash_proc) && OidIsValid(typentry->eq_opr))
+			restrictinfo->right_hasheqoperator = typentry->eq_opr;
+	}
 }

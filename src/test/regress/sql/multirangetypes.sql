@@ -505,6 +505,7 @@ select count(*) from test_multirange_gist where mr @> '{}'::int4multirange;
 select count(*) from test_multirange_gist where mr @> int4multirange(int4range(10,20), int4range(30,40));
 select count(*) from test_multirange_gist where mr && '{(10,20),(30,40),(50,60)}'::int4multirange;
 select count(*) from test_multirange_gist where mr <@ '{(10,30),(40,60),(70,90)}'::int4multirange;
+select count(*) from test_multirange_gist where mr <@ '{[1,11),[21,31),[41,51)}'::int4multirange;
 select count(*) from test_multirange_gist where mr << int4multirange(int4range(100,200), int4range(400,500));
 select count(*) from test_multirange_gist where mr >> int4multirange(int4range(100,200), int4range(400,500));
 select count(*) from test_multirange_gist where mr &< int4multirange(int4range(100,200), int4range(400,500));
@@ -550,6 +551,7 @@ select count(*) from test_multirange_gist where mr @> '{}'::int4multirange;
 select count(*) from test_multirange_gist where mr @> int4multirange(int4range(10,20), int4range(30,40));
 select count(*) from test_multirange_gist where mr && '{(10,20),(30,40),(50,60)}'::int4multirange;
 select count(*) from test_multirange_gist where mr <@ '{(10,30),(40,60),(70,90)}'::int4multirange;
+select count(*) from test_multirange_gist where mr <@ '{[1,11),[21,31),[41,51)}'::int4multirange;
 select count(*) from test_multirange_gist where mr << int4multirange(int4range(100,200), int4range(400,500));
 select count(*) from test_multirange_gist where mr >> int4multirange(int4range(100,200), int4range(400,500));
 select count(*) from test_multirange_gist where mr &< int4multirange(int4range(100,200), int4range(400,500));
@@ -923,3 +925,12 @@ create function mr_inoutparam_fail(inout i anyelement, out r anymultirange)
 --should fail
 create function mr_table_fail(i anyelement) returns table(i anyelement, r anymultirange)
   as $$ select $1, '[1,10]' $$ language sql;
+
+--
+-- Check that numeric overflow during analyze does not make it fail
+--
+
+create table multirange_analyze_test (r nummultirange);
+insert into multirange_analyze_test values ('{[1e1000, 2e1000], [-9e131071, 9e131071]}'::nummultirange);
+analyze multirange_analyze_test;
+drop table multirange_analyze_test;

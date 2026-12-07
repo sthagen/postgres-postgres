@@ -83,7 +83,6 @@ static BIO_METHOD *port_bio_method(void);
 static int	ssl_set_port_bio(Port *port);
 
 static DH  *load_dh_file(char *filename, bool isServerStart);
-static DH  *load_dh_buffer(const char *buffer, size_t len);
 static int	ssl_external_passwd_cb(char *buf, int size, int rwflag, void *userdata);
 static int	dummy_ssl_passwd_cb(char *buf, int size, int rwflag, void *userdata);
 static int	verify_cb(int ok, X509_STORE_CTX *ctx);
@@ -95,7 +94,7 @@ static int	alpn_cb(SSL *ssl,
 					unsigned int inlen,
 					void *userdata);
 static bool initialize_dh(SSL_CTX *context, bool isServerStart);
-static bool initialize_ecdh(SSL_CTX *context, bool isServerStart);
+static bool initialize_groups(SSL_CTX *context, bool isServerStart);
 static const char *SSLerrmessageExt(unsigned long ecode, const char *replacement);
 static const char *SSLerrmessage(unsigned long ecode);
 static bool init_host_context(HostsLine *host, bool isServerStart, bool *hasWarned)
@@ -167,6 +166,7 @@ be_tls_init(bool isServerStart)
 	int			ssl_ver_max = -1;
 	host_cache_hash *host_cache = NULL;
 	bool		hasWarned = false;
+	int			nloaded = 0;
 
 	/*
 	 * Since we don't know which host we're using until the ClientHello is
@@ -331,10 +331,20 @@ be_tls_init(bool isServerStart)
 			 * Create the SSL context only once the entry has been accepted
 			 * and added to new_hosts, as the cleanup callback can only free
 			 * contexts of entries it can reach from there.
+			 *
+			 * An EXEC_BACKEND child has no previous configuration to fall
+			 * back on, so rather than leaving the backend without SSL for all
+			 * hosts we keep a failed entry without a context.  Connections
+			 * selecting it will fail the handshake.
 			 */
-			if (!init_host_context(host, isServerStart, &hasWarned))
+			if (init_host_context(host, isServerStart, &hasWarned))
+				nloaded++;
+			else if (!IsUnderPostmaster)
 				goto error;
 		}
+
+		if (nloaded == 0)
+			goto error;
 	}
 
 	/*
@@ -525,10 +535,10 @@ be_tls_init(bool isServerStart)
 	SSL_CTX_set_options(context, SSL_OP_NO_CLIENT_RENEGOTIATION);
 #endif
 
-	/* set up ephemeral DH and ECDH keys */
+	/* set up key exchange */
 	if (!initialize_dh(context, isServerStart))
 		goto error;
-	if (!initialize_ecdh(context, isServerStart))
+	if (!initialize_groups(context, isServerStart))
 		goto error;
 
 	/* set up the allowed cipher list for TLSv1.2 and below */
@@ -1577,32 +1587,6 @@ load_dh_file(char *filename, bool isServerStart)
 }
 
 /*
- *	Load hardcoded DH parameters.
- *
- *	If DH parameters cannot be loaded from a specified file, we can load
- *	the hardcoded DH parameters supplied with the backend to prevent
- *	problems.
- */
-static DH  *
-load_dh_buffer(const char *buffer, size_t len)
-{
-	BIO		   *bio;
-	DH		   *dh = NULL;
-
-	bio = BIO_new_mem_buf(buffer, len);
-	if (bio == NULL)
-		return NULL;
-	dh = PEM_read_bio_DHparams(bio, NULL, NULL, NULL);
-	if (dh == NULL)
-		ereport(DEBUG2,
-				(errmsg_internal("DH load buffer: %s",
-								 SSLerrmessage(ERR_get_error()))));
-	BIO_free(bio);
-
-	return dh;
-}
-
-/*
  *	Passphrase collection callback using ssl_passphrase_command
  */
 static int
@@ -2098,6 +2082,17 @@ sni_clienthello_cb(SSL *ssl, int *al, void *arg)
 	}
 
 found:
+	if (install_config->ssl_ctx == NULL)
+	{
+		*al = SSL_AD_INTERNAL_ERROR;
+		ereport(COMMERROR,
+				errcode(ERRCODE_CONFIG_FILE_ERROR),
+				errmsg("SSL configuration for host could not be loaded, terminating connection"),
+				errcontext("line %d of configuration file \"%s\"",
+						   install_config->linenumber, install_config->sourcefile));
+		return SSL_CLIENT_HELLO_ERROR;
+	}
+
 	if (!ssl_update_ssl(ssl, install_config))
 	{
 		*al = SSL_AD_INTERNAL_ERROR;
@@ -2112,60 +2107,60 @@ found:
 #endif							/* HAVE_SSL_CTX_SET_CLIENT_HELLO_CB */
 
 /*
- * Set DH parameters for generating ephemeral DH keys.  The
- * DH parameters can take a long time to compute, so they must be
- * precomputed.
- *
- * Since few sites will bother to create a parameter file, we also
- * provide a fallback to the parameters provided by the OpenSSL
- * project.
- *
- * These values can be static (once loaded or computed) since the
- * OpenSSL library can efficiently generate random keys from the
- * information provided.
+ * Set DH parameters for generating ephemeral DH keys.
  */
 static bool
 initialize_dh(SSL_CTX *context, bool isServerStart)
 {
-	DH		   *dh = NULL;
-
 	SSL_CTX_set_options(context, SSL_OP_SINGLE_DH_USE);
 
 	if (ssl_dh_params_file[0])
+	{
+		DH		   *dh;
+
 		dh = load_dh_file(ssl_dh_params_file, isServerStart);
-	if (!dh)
-		dh = load_dh_buffer(FILE_DH2048, sizeof(FILE_DH2048));
-	if (!dh)
-	{
-		ereport(isServerStart ? FATAL : LOG,
-				(errcode(ERRCODE_CONFIG_FILE_ERROR),
-				 errmsg("DH: could not load DH parameters")));
-		return false;
-	}
 
-	if (SSL_CTX_set_tmp_dh(context, dh) != 1)
-	{
-		ereport(isServerStart ? FATAL : LOG,
-				(errcode(ERRCODE_CONFIG_FILE_ERROR),
-				 errmsg("DH: could not set DH parameters: %s",
-						SSLerrmessage(ERR_get_error()))));
+		if (!dh)
+			return false;
+
+		if (SSL_CTX_set_tmp_dh(context, dh) != 1)
+		{
+			ereport(isServerStart ? FATAL : LOG,
+					(errcode(ERRCODE_CONFIG_FILE_ERROR),
+					 errmsg("DH: could not set DH parameters: %s",
+							SSLerrmessage(ERR_get_error()))));
+			DH_free(dh);
+			return false;
+		}
+
 		DH_free(dh);
-		return false;
+	}
+	else
+	{
+		/* If ssl_dh_params_file is not set, let OpenSSL pick a default. */
+
+		if (SSL_CTX_set_dh_auto(context, 1) != 1)
+		{
+			ereport(isServerStart ? FATAL : LOG,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("DH: could not set DH parameters: %s",
+							SSLerrmessage(ERR_get_error()))));
+			return false;
+		}
 	}
 
-	DH_free(dh);
 	return true;
 }
 
 /*
- * Set ECDH parameters for generating ephemeral Elliptic Curve DH
- * keys.  This is much simpler than the DH parameters, as we just
- * need to provide the name of the curve to OpenSSL.
+ * Set the group(s) to use for TLS key exchange.  This is much simpler
+ * than the static DH parameters, as we just need to provide the
+ * colon-separated list of group names to OpenSSL.
  */
 static bool
-initialize_ecdh(SSL_CTX *context, bool isServerStart)
+initialize_groups(SSL_CTX *context, bool isServerStart)
 {
-	if (SSL_CTX_set1_groups_list(context, SSLECDHCurve) != 1)
+	if (SSL_CTX_set1_groups_list(context, SSLNamedGroups) != 1)
 	{
 		/*
 		 * OpenSSL 3.3.0 introduced proper error messages for group parsing

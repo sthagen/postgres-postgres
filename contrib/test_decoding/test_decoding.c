@@ -72,9 +72,9 @@ static void pg_decode_truncate(LogicalDecodingContext *ctx,
 static bool pg_decode_filter(LogicalDecodingContext *ctx,
 							 ReplOriginId origin_id);
 static void pg_decode_message(LogicalDecodingContext *ctx,
-							  ReorderBufferTXN *txn, XLogRecPtr lsn,
-							  bool transactional, const char *prefix,
-							  Size sz, const char *message);
+							  ReorderBufferTXN *txn, TransactionId xid,
+							  XLogRecPtr lsn, bool transactional,
+							  const char *prefix, Size sz, const char *message);
 static bool pg_decode_filter_prepare(LogicalDecodingContext *ctx,
 									 TransactionId xid,
 									 const char *gid);
@@ -112,9 +112,10 @@ static void pg_decode_stream_change(LogicalDecodingContext *ctx,
 									Relation relation,
 									ReorderBufferChange *change);
 static void pg_decode_stream_message(LogicalDecodingContext *ctx,
-									 ReorderBufferTXN *txn, XLogRecPtr lsn,
-									 bool transactional, const char *prefix,
-									 Size sz, const char *message);
+									 ReorderBufferTXN *txn, TransactionId xid,
+									 XLogRecPtr lsn, bool transactional,
+									 const char *prefix, Size sz,
+									 const char *message);
 static void pg_decode_stream_truncate(LogicalDecodingContext *ctx,
 									  ReorderBufferTXN *txn,
 									  int nrelations, Relation relations[],
@@ -135,14 +136,17 @@ _PG_output_plugin_init(OutputPluginCallbacks *cb)
 	cb->change_cb = pg_decode_change;
 	cb->truncate_cb = pg_decode_truncate;
 	cb->commit_cb = pg_decode_commit_txn;
-	cb->filter_by_origin_cb = pg_decode_filter;
-	cb->shutdown_cb = pg_decode_shutdown;
 	cb->message_cb = pg_decode_message;
+	cb->filter_by_origin_cb = pg_decode_filter;
+	cb->filter_by_rlocator_cb = NULL;
+	cb->shutdown_cb = pg_decode_shutdown;
+
 	cb->filter_prepare_cb = pg_decode_filter_prepare;
 	cb->begin_prepare_cb = pg_decode_begin_prepare_txn;
 	cb->prepare_cb = pg_decode_prepare_txn;
 	cb->commit_prepared_cb = pg_decode_commit_prepared_txn;
 	cb->rollback_prepared_cb = pg_decode_rollback_prepared_txn;
+
 	cb->stream_start_cb = pg_decode_stream_start;
 	cb->stream_stop_cb = pg_decode_stream_stop;
 	cb->stream_abort_cb = pg_decode_stream_abort;
@@ -753,8 +757,9 @@ pg_decode_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 
 static void
 pg_decode_message(LogicalDecodingContext *ctx,
-				  ReorderBufferTXN *txn, XLogRecPtr lsn, bool transactional,
-				  const char *prefix, Size sz, const char *message)
+				  ReorderBufferTXN *txn, TransactionId xid, XLogRecPtr lsn,
+				  bool transactional, const char *prefix, Size sz,
+				  const char *message)
 {
 	TestDecodingData *data = ctx->output_plugin_private;
 	TestDecodingTxnData *txndata;
@@ -954,8 +959,8 @@ pg_decode_stream_change(LogicalDecodingContext *ctx,
  */
 static void
 pg_decode_stream_message(LogicalDecodingContext *ctx,
-						 ReorderBufferTXN *txn, XLogRecPtr lsn, bool transactional,
-						 const char *prefix, Size sz, const char *message)
+						 ReorderBufferTXN *txn, TransactionId xid, XLogRecPtr lsn,
+						 bool transactional, const char *prefix, Size sz, const char *message)
 {
 	/* Output stream start if we haven't yet for transactional messages. */
 	if (transactional)

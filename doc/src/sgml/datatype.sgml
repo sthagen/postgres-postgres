@@ -1001,7 +1001,7 @@ ALTER SEQUENCE <replaceable class="parameter">tablename</replaceable>_<replaceab
         be "holes" or gaps in the sequence of values which appears in the
         column, even if no rows are ever deleted.  A value allocated
         from the sequence is still "used up" even if a row containing that
-        value is never successfully inserted into the table column.  This
+        value is never successfully inserted into the table.  This
         may happen, for example, if the inserting transaction rolls back.
         See <literal>nextval()</literal> in <xref linkend="functions-sequence"/>
         for details.
@@ -4888,6 +4888,13 @@ SELECT * FROM pg_attribute
         <entry>any</entry>
         <entry>numeric object identifier</entry>
         <entry><literal>564182</literal></entry>
+       </row>
+
+       <row>
+        <entry><type>oid8</type></entry>
+        <entry>any</entry>
+        <entry>64-bit numeric object identifier</entry>
+        <entry><literal>4294967296</literal></entry>
        </row>
 
        <row>

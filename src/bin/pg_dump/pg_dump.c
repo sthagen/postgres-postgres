@@ -41,6 +41,7 @@
 #include "access/attnum.h"
 #include "access/sysattr.h"
 #include "access/transam.h"
+#include "access/xlogdefs.h"
 #include "catalog/pg_aggregate_d.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_attribute_d.h"
@@ -139,7 +140,7 @@ typedef struct
 	int64		cache;			/* cache size */
 	int64		last_value;		/* last value of sequence */
 	bool		is_called;		/* whether nextval advances before returning */
-	bool		null_seqtuple;	/* did pg_get_sequence_data return nulls? */
+	bool		null_seqtuple;	/* did we get nulls for the sequence data? */
 } SequenceItem;
 
 typedef enum OidOptions
@@ -315,7 +316,7 @@ static void dumpTable(Archive *fout, const TableInfo *tbinfo);
 static void dumpTableSchema(Archive *fout, const TableInfo *tbinfo);
 static void dumpTableAttach(Archive *fout, const TableAttachInfo *attachinfo);
 static void dumpAttrDef(Archive *fout, const AttrDefInfo *adinfo);
-static void collectSequences(Archive *fout);
+static void collectSequences(Archive *fout, TableInfo *tblinfo, int numTables);
 static void dumpSequence(Archive *fout, const TableInfo *tbinfo);
 static void dumpSequenceData(Archive *fout, const TableDataInfo *tdinfo);
 static void dumpIndex(Archive *fout, const IndxInfo *indxinfo);
@@ -402,6 +403,9 @@ static void binary_upgrade_extension_member(PQExpBuffer upgrade_buffer,
 											const char *objtype,
 											const char *objname,
 											const char *objnamespace);
+static void binary_upgrade_set_next_attribute_versions(PQExpBuffer upgrade_buffer,
+													   int numatts,
+													   const uint64 *attversions);
 static const char *getAttrName(int attrnum, const TableInfo *tblInfo);
 static const char *fmtCopyColumnList(const TableInfo *ti, PQExpBuffer buffer);
 static bool nonemptyReloptions(const char *reloptions);
@@ -850,7 +854,7 @@ main(int argc, char **argv)
 						schema_only, "-s/--schema-only");
 
 	/* --include-foreign-data is incompatible with --schema-only */
-	check_mut_excl_opts(foreign_servers_include_patterns.head, "--include-foreign-data",
+	check_mut_excl_opts(foreign_servers_include_patterns.head != NULL, "--include-foreign-data",
 						schema_only, "-s/--schema-only");
 
 	if (numWorkers > 1 && foreign_servers_include_patterns.head != NULL)
@@ -892,11 +896,13 @@ main(int argc, char **argv)
 
 	/* archiveFormat specific setup */
 	if (archiveFormat == archNull)
-	{
 		plainText = 1;
-
+	if (archiveFormat == archNull ||
+		archiveFormat == archTar)
+	{
 		/*
 		 * If you don't provide a restrict key, one will be appointed for you.
+		 * tar format uses this for its undocumented restore.sql file.
 		 */
 		if (!dopt.restrict_key)
 			dopt.restrict_key = generate_restrict_key();
@@ -906,8 +912,8 @@ main(int argc, char **argv)
 			pg_fatal("invalid restrict key");
 	}
 	else if (dopt.restrict_key)
-		pg_fatal("option %s can only be used with %s",
-				 "--restrict-key", "--format=plain");
+		pg_fatal("option %s can only be used with %s or %s",
+				 "--restrict-key", "--format=plain", "--format=tar");
 
 	/*
 	 * Custom and directory formats are compressed by default with gzip when
@@ -1169,7 +1175,7 @@ main(int argc, char **argv)
 		collectBinaryUpgradeClassOids(fout);
 
 	/* Collect sequence information. */
-	collectSequences(fout);
+	collectSequences(fout, tblinfo, numTables);
 
 	/* Lastly, create dummy objects to represent the section boundaries */
 	boundaryObjs = createBoundaryObjects();
@@ -1661,10 +1667,16 @@ expand_schema_name_patterns(Archive *fout,
 		PQExpBufferData dbbuf;
 		int			dotcnt;
 
+		/*
+		 * The pg_conflict schema, which holds the conflict log tables, is not
+		 * selectable. The tables are dumped only by pg_upgrade, along with
+		 * the subscriptions.
+		 */
 		appendPQExpBufferStr(query,
-							 "SELECT oid FROM pg_catalog.pg_namespace n\n");
+							 "SELECT oid FROM pg_catalog.pg_namespace n\n"
+							 "WHERE n.nspname OPERATOR(pg_catalog.<>) 'pg_conflict'\n");
 		initPQExpBuffer(&dbbuf);
-		processSQLNamePattern(GetConnection(fout), query, cell->val, false,
+		processSQLNamePattern(GetConnection(fout), query, cell->val, true,
 							  false, NULL, "n.nspname", NULL, NULL, &dbbuf,
 							  &dotcnt);
 		if (dotcnt > 1)
@@ -1829,6 +1841,10 @@ expand_table_name_patterns(Archive *fout,
 		 * would be unnecessary given a pg_table_is_visible() variant taking a
 		 * search_path argument.
 		 *
+		 * Conflict log tables, which are in the pg_conflict schema, are not
+		 * selectable, as they are dumped only by pg_upgrade, along with the
+		 * subscriptions.
+		 *
 		 * For with_child_tables, we start with the basic query's results and
 		 * recursively search the inheritance tree to add child tables.
 		 */
@@ -1843,7 +1859,8 @@ expand_table_name_patterns(Archive *fout,
 						  "\n     LEFT JOIN pg_catalog.pg_namespace n"
 						  "\n     ON n.oid OPERATOR(pg_catalog.=) c.relnamespace"
 						  "\nWHERE c.relkind OPERATOR(pg_catalog.=) ANY"
-						  "\n    (array['%c', '%c', '%c', '%c', '%c', '%c'])\n",
+						  "\n    (array['%c', '%c', '%c', '%c', '%c', '%c'])"
+						  "\n    AND n.nspname OPERATOR(pg_catalog.<>) 'pg_conflict'\n",
 						  RELKIND_RELATION, RELKIND_SEQUENCE, RELKIND_VIEW,
 						  RELKIND_MATVIEW, RELKIND_FOREIGN_TABLE,
 						  RELKIND_PARTITIONED_TABLE);
@@ -1992,6 +2009,24 @@ selectDumpableNamespace(NamespaceInfo *nsinfo, Archive *fout)
 		 * pg_init_privs).
 		 */
 		nsinfo->dobj.dump_contains = nsinfo->dobj.dump = DUMP_COMPONENT_ACL;
+	}
+	else if (strcmp(nsinfo->dobj.name, "pg_conflict") == 0)
+	{
+		/*
+		 * The pg_conflict schema holds the conflict log tables of the
+		 * subscriptions.  In binary-upgrade mode, which only pg_upgrade uses,
+		 * dump the tables with their privileges, comments, and security
+		 * labels so that CREATE SUBSCRIPTION can link to them, and dump only
+		 * the ACL of the schema itself, as for pg_catalog. In other modes,
+		 * CREATE SUBSCRIPTION creates the tables again, so dump nothing.
+		 */
+		if (fout->dopt->binary_upgrade)
+		{
+			nsinfo->dobj.dump = DUMP_COMPONENT_ACL;
+			nsinfo->dobj.dump_contains = DUMP_COMPONENT_ALL;
+		}
+		else
+			nsinfo->dobj.dump_contains = nsinfo->dobj.dump = DUMP_COMPONENT_NONE;
 	}
 	else if (strncmp(nsinfo->dobj.name, "pg_", 3) == 0 ||
 			 strcmp(nsinfo->dobj.name, "information_schema") == 0)
@@ -5136,6 +5171,7 @@ getSubscriptions(Archive *fout)
 	int			i_subfailover;
 	int			i_subretaindeadtuples;
 	int			i_submaxretention;
+	int			i_subconflictlogdest;
 	int			i,
 				ntups;
 
@@ -5234,9 +5270,16 @@ getSubscriptions(Archive *fout)
 							 " '-1' AS subwalrcvtimeout,\n");
 
 	if (fout->remoteVersion >= 190000)
-		appendPQExpBufferStr(query, " fs.srvname AS subservername\n");
+		appendPQExpBufferStr(query, " fs.srvname AS subservername,\n");
 	else
-		appendPQExpBufferStr(query, " NULL AS subservername\n");
+		appendPQExpBufferStr(query, " NULL AS subservername,\n");
+
+	if (fout->remoteVersion >= 200000)
+		appendPQExpBufferStr(query,
+							 " s.subconflictlogdest\n");
+	else
+		appendPQExpBufferStr(query,
+							 " 'log' AS subconflictlogdest\n");
 
 	appendPQExpBufferStr(query,
 						 "FROM pg_subscription s\n");
@@ -5285,6 +5328,7 @@ getSubscriptions(Archive *fout)
 	i_subpublications = PQfnumber(res, "subpublications");
 	i_suborigin = PQfnumber(res, "suborigin");
 	i_suboriginremotelsn = PQfnumber(res, "suboriginremotelsn");
+	i_subconflictlogdest = PQfnumber(res, "subconflictlogdest");
 
 	subinfo = pg_malloc_array(SubscriptionInfo, ntups);
 
@@ -5342,6 +5386,9 @@ getSubscriptions(Archive *fout)
 		else
 			subinfo[i].suboriginremotelsn =
 				pg_strdup(PQgetvalue(res, i, i_suboriginremotelsn));
+
+		subinfo[i].subconflictlogdest =
+			pg_strdup(PQgetvalue(res, i, i_subconflictlogdest));
 
 		/* Decide whether we want to dump it */
 		selectDumpableObject(&(subinfo[i].dobj), fout);
@@ -5535,6 +5582,14 @@ dumpSubscription(Archive *fout, const SubscriptionInfo *subinfo)
 	appendPQExpBuffer(delq, "DROP SUBSCRIPTION %s;\n",
 					  qsubname);
 
+	if (dopt->binary_upgrade)
+	{
+		appendPQExpBufferStr(query, "\n-- For binary upgrade, must preserve pg_subscription.oid\n");
+		appendPQExpBuffer(query,
+						  "SELECT pg_catalog.binary_upgrade_set_next_pg_subscription_oid('%u'::pg_catalog.oid);\n\n",
+						  subinfo->dobj.catId.oid);
+	}
+
 	appendPQExpBuffer(query, "CREATE SUBSCRIPTION %s ",
 					  qsubname);
 	if (subinfo->subservername)
@@ -5605,6 +5660,10 @@ dumpSubscription(Archive *fout, const SubscriptionInfo *subinfo)
 
 	if (pg_strcasecmp(subinfo->suborigin, LOGICALREP_ORIGIN_ANY) != 0)
 		appendPQExpBuffer(query, ", origin = %s", subinfo->suborigin);
+
+	if (pg_strcasecmp(subinfo->subconflictlogdest, "log") != 0)
+		appendPQExpBuffer(query, ", conflict_log_destination = %s",
+						  subinfo->subconflictlogdest);
 
 	appendPQExpBufferStr(query, ");\n");
 
@@ -5985,6 +6044,37 @@ binary_upgrade_set_pg_class_oids(Archive *fout,
 	}
 
 	appendPQExpBufferChar(upgrade_buffer, '\n');
+}
+
+/*
+ * Emit SQL to pre-set the attribute versions for the next relation to be
+ * created.
+ *
+ * attversions[j] is the version of attribute j+1, or InvalidXLogRecPtr if it
+ * was unversioned in the source cluster. This needs to include dropped
+ * attributes.
+ *
+ * The version has to be set as part of the CREATE itself, rather than be
+ * fixed up afterwards, as some CREATE statements can contain expressions that
+ * can embed a row type constant of the relation being created. If the
+ * attribute versions were to be updated subsequently, the embedded datums
+ * would be considered "out-of-date" and throw errors on use.
+ */
+static void
+binary_upgrade_set_next_attribute_versions(PQExpBuffer upgrade_buffer,
+										   int numatts,
+										   const uint64 *attversions)
+{
+	appendPQExpBufferStr(upgrade_buffer,
+						 "\n-- For binary upgrade, must preserve the attribute versions\n"
+						 "SELECT pg_catalog.binary_upgrade_set_next_attribute_versions('{");
+
+	for (int j = 0; j < numatts; j++)
+		appendPQExpBuffer(upgrade_buffer, "%s%X/%X",
+						  j > 0 ? "," : "",
+						  LSN_FORMAT_ARGS(attversions[j]));
+
+	appendPQExpBufferStr(upgrade_buffer, "}'::pg_catalog.pg_lsn[]);\n\n");
 }
 
 /*
@@ -9173,6 +9263,7 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 	int			i_notnull_islocal;
 	int			i_notnull_invalidoid;
 	int			i_attoptions;
+	int			i_attversion;
 	int			i_attcollation;
 	int			i_attcompression;
 	int			i_attfdwoptions;
@@ -9249,8 +9340,39 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 						 "a.attlen,\n"
 						 "a.attalign,\n"
 						 "a.attislocal,\n"
-						 "pg_catalog.format_type(t.oid, a.atttypmod) AS atttypname,\n"
-						 "array_to_string(a.attoptions, ', ') AS attoptions,\n"
+						 "pg_catalog.format_type(t.oid, a.atttypmod) AS atttypname,\n");
+
+	/*
+	 * Read attoptions and attversion.
+	 *
+	 * Attversion is stored as a special attoptions value in the
+	 * back-branches. In that case we need to remove the special attoptions
+	 * value.
+	 *
+	 * Attribute versioning may also have been backpatched to versions older
+	 * than the ones it was backpatched to upstream, so do this for all server
+	 * versions, without using functions missing in old versions (like
+	 * starts_with()).
+	 */
+	if (fout->remoteVersion >= 200000)
+		appendPQExpBufferStr(q,
+							 "array_to_string(a.attoptions, ', ') AS attoptions,\n"
+							 "a.attversion - '0/0' AS attversion,\n");
+	else
+		appendPQExpBuffer(q,
+						  "array_to_string(ARRAY(\n"
+						  "  SELECT o FROM unnest(a.attoptions) o\n"
+						  "  WHERE substr(o, 1, %2$zu) <> '%1$s='\n"
+						  "), ', ') AS attoptions,\n"
+						  "(\n"
+						  "  SELECT substr(o, %2$zu + 1)\n"
+						  "  FROM unnest(a.attoptions) o\n"
+						  "  WHERE substr(o, 1, %2$zu) = '%1$s='\n"
+						  ") AS attversion,\n",
+						  ATTRIBUTE_VERSION_ATTOPTION,
+						  strlen(ATTRIBUTE_VERSION_ATTOPTION) + 1);
+
+	appendPQExpBufferStr(q,
 						 "CASE WHEN a.attcollation <> t.typcollation "
 						 "THEN a.attcollation ELSE 0 END AS attcollation,\n"
 						 "pg_catalog.array_to_string(ARRAY("
@@ -9382,6 +9504,7 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 	i_notnull_noinherit = PQfnumber(res, "notnull_noinherit");
 	i_notnull_islocal = PQfnumber(res, "notnull_islocal");
 	i_attoptions = PQfnumber(res, "attoptions");
+	i_attversion = PQfnumber(res, "attversion");
 	i_attcollation = PQfnumber(res, "attcollation");
 	i_attcompression = PQfnumber(res, "attcompression");
 	i_attfdwoptions = PQfnumber(res, "attfdwoptions");
@@ -9444,6 +9567,7 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 		tbinfo->attalign = pg_malloc_array(char, numatts);
 		tbinfo->attislocal = pg_malloc_array(bool, numatts);
 		tbinfo->attoptions = pg_malloc_array(char *, numatts);
+		tbinfo->attversion = pg_malloc_array(uint64, numatts);
 		tbinfo->attcollation = pg_malloc_array(Oid, numatts);
 		tbinfo->attcompression = pg_malloc_array(char, numatts);
 		tbinfo->attfdwoptions = pg_malloc_array(char *, numatts);
@@ -9473,8 +9597,17 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 			tbinfo->typstorage[j] = *(PQgetvalue(res, r, i_typstorage));
 			tbinfo->attidentity[j] = *(PQgetvalue(res, r, i_attidentity));
 			tbinfo->attgenerated[j] = *(PQgetvalue(res, r, i_attgenerated));
-			tbinfo->needs_override = tbinfo->needs_override || (tbinfo->attidentity[j] == ATTRIBUTE_IDENTITY_ALWAYS);
 			tbinfo->attisdropped[j] = (PQgetvalue(res, r, i_attisdropped)[0] == 't');
+
+			/*
+			 * ALTER TABLE DROP COLUMN does not clear attidentity, so we must
+			 * ignore dropped columns here or we'd emit a spurious OVERRIDING
+			 * SYSTEM VALUE clause for the table's data.
+			 */
+			if (tbinfo->attidentity[j] == ATTRIBUTE_IDENTITY_ALWAYS &&
+				!tbinfo->attisdropped[j])
+				tbinfo->needs_override = true;
+
 			tbinfo->attlen[j] = atoi(PQgetvalue(res, r, i_attlen));
 			tbinfo->attalign[j] = *(PQgetvalue(res, r, i_attalign));
 			tbinfo->attislocal[j] = (PQgetvalue(res, r, i_attislocal)[0] == 't');
@@ -9492,6 +9625,10 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 			tbinfo->notnull_comment[j] = PQgetisnull(res, r, i_notnull_comment) ?
 				NULL : pg_strdup(PQgetvalue(res, r, i_notnull_comment));
 			tbinfo->attoptions[j] = pg_strdup(PQgetvalue(res, r, i_attoptions));
+			if (PQgetisnull(res, r, i_attversion))
+				tbinfo->attversion[j] = 0;
+			else
+				tbinfo->attversion[j] = strtou64(PQgetvalue(res, r, i_attversion), NULL, 10);
 			tbinfo->attcollation[j] = atooid(PQgetvalue(res, r, i_attcollation));
 			tbinfo->attcompression[j] = *(PQgetvalue(res, r, i_attcompression));
 			tbinfo->attfdwoptions[j] = pg_strdup(PQgetvalue(res, r, i_attfdwoptions));
@@ -12884,8 +13021,11 @@ dumpCompositeType(Archive *fout, const TypeInfo *tyinfo)
 	int			i_attalign;
 	int			i_attisdropped;
 	int			i_attcollation;
+	int			i_attnum;
+	int			i_attversion;
 	int			i;
 	int			actual_atts;
+	uint64	   *attversions = NULL;
 
 	if (!fout->is_prepared[PREPQUERY_DUMPCOMPOSITETYPE])
 	{
@@ -12903,7 +13043,28 @@ dumpCompositeType(Archive *fout, const TypeInfo *tyinfo)
 							 "pg_catalog.format_type(a.atttypid, a.atttypmod) AS atttypdefn, "
 							 "a.attlen, a.attalign, a.attisdropped, "
 							 "CASE WHEN a.attcollation <> at.typcollation "
-							 "THEN a.attcollation ELSE 0 END AS attcollation "
+							 "THEN a.attcollation ELSE 0 END AS attcollation, ");
+
+		/*
+		 * See similar code in getTableAttrs().
+		 *
+		 * XXX: This query is non-trivial enough to make deduplicating with
+		 * getTableAttrs() worthwhile. But ISTM the proper way for that is to
+		 * deduplicate all of getTableAttrs() and dumpCompositeType().
+		 */
+		if (fout->remoteVersion >= 200000)
+			appendPQExpBufferStr(query,
+								 "a.attversion - '0/0' AS attversion ");
+		else
+			appendPQExpBuffer(query,
+							  "(\n"
+							  " SELECT substr(o, %2$zu + 1)\n"
+							  " FROM unnest(a.attoptions) o\n"
+							  " WHERE substr(o, 1, %2$zu) = '%1$s=') AS attversion\n",
+							  ATTRIBUTE_VERSION_ATTOPTION,
+							  strlen(ATTRIBUTE_VERSION_ATTOPTION) + 1);
+
+		appendPQExpBufferStr(query,
 							 "FROM pg_catalog.pg_type ct "
 							 "JOIN pg_catalog.pg_attribute a ON a.attrelid = ct.typrelid "
 							 "LEFT JOIN pg_catalog.pg_type at ON at.oid = a.atttypid "
@@ -12929,13 +13090,30 @@ dumpCompositeType(Archive *fout, const TypeInfo *tyinfo)
 	i_attalign = PQfnumber(res, "attalign");
 	i_attisdropped = PQfnumber(res, "attisdropped");
 	i_attcollation = PQfnumber(res, "attcollation");
+	i_attnum = PQfnumber(res, "attnum");
+	i_attversion = PQfnumber(res, "attversion");
 
 	if (dopt->binary_upgrade)
 	{
+		/*
+		 * Collect the attribute versions in a pass of their own, so that they
+		 * can be emitted before the CREATE TYPE, like in dumpTableSchema().
+		 */
+		attversions = pg_malloc0_array(uint64, ntups);
+		for (i = 0; i < ntups; i++)
+		{
+			int			attnum = atoi(PQgetvalue(res, i, i_attnum));
+
+			if (attnum >= 1 && attnum <= ntups &&
+				!PQgetisnull(res, i, i_attversion))
+				attversions[attnum - 1] = strtou64(PQgetvalue(res, i, i_attversion), NULL, 10);
+		}
+
 		binary_upgrade_set_type_oids_by_type_oid(fout, q,
 												 tyinfo->dobj.catId.oid,
 												 false, false);
 		binary_upgrade_set_pg_class_oids(fout, q, tyinfo->typrelid);
+		binary_upgrade_set_next_attribute_versions(q, ntups, attversions);
 	}
 
 	qtypname = pg_strdup(fmtId(tyinfo->dobj.name));
@@ -13057,6 +13235,8 @@ dumpCompositeType(Archive *fout, const TypeInfo *tyinfo)
 	PQclear(res);
 	destroyPQExpBuffer(q);
 	destroyPQExpBuffer(dropped);
+	if (attversions != NULL)
+		pg_free(attversions);
 	destroyPQExpBuffer(delq);
 	destroyPQExpBuffer(query);
 	pg_free(qtypname);
@@ -17031,7 +17211,14 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 					   qrelname);
 
 	if (dopt->binary_upgrade)
+	{
 		binary_upgrade_set_type_oids_by_rel(fout, q, tbinfo);
+
+		/* only relations with a row type have versioned attributes */
+		if (RELKIND_HAS_ROWTYPE(tbinfo->relkind))
+			binary_upgrade_set_next_attribute_versions(q, tbinfo->numatts,
+													   tbinfo->attversion);
+	}
 
 	/* Is it a table or a view? */
 	if (tbinfo->relkind == RELKIND_VIEW)
@@ -17148,6 +17335,11 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 
 		appendPQExpBuffer(delq, "DROP %s %s;\n", reltypename, qualrelname);
 
+		/*
+		 * This also keeps the OIDs and filenodes of a conflict log table, so
+		 * that pg_upgrade finds its files and pg_subscription's
+		 * subconflictlogrelid stays the same.
+		 */
 		if (dopt->binary_upgrade)
 			binary_upgrade_set_pg_class_oids(fout, q,
 											 tbinfo->dobj.catId.oid);
@@ -17311,13 +17503,11 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 					appendPQExpBufferStr(q, "\n    ");
 					actual_atts++;
 
-					if (tbinfo->notnull_constrs[j][0] == '\0')
-						appendPQExpBuffer(q, "NOT NULL %s",
-										  fmtId(tbinfo->attnames[j]));
-					else
-						appendPQExpBuffer(q, "CONSTRAINT %s NOT NULL %s",
-										  tbinfo->notnull_constrs[j],
-										  fmtId(tbinfo->attnames[j]));
+					if (tbinfo->notnull_constrs[j][0] != '\0')
+						appendPQExpBuffer(q, "CONSTRAINT %s ",
+										  fmtId(tbinfo->notnull_constrs[j]));
+					appendPQExpBuffer(q, "NOT NULL %s",
+									  fmtId(tbinfo->attnames[j]));
 
 					if (tbinfo->notnull_noinh[j])
 						appendPQExpBufferStr(q, " NO INHERIT");
@@ -17902,6 +18092,16 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 		char	   *tableam = NULL;
 
 		/*
+		 * Do not emit "ALTER TABLE ... OWNER TO ..." for a conflict log
+		 * table, which is a table of the pg_conflict schema. Changing its
+		 * owner is not allowed. Its owner follows the owner of the
+		 * subscription, and is set when the ALTER SUBSCRIPTION ... OWNER TO
+		 * of the dump is restored.
+		 */
+		bool		conflict_log_table =
+			strcmp(tbinfo->dobj.namespace->dobj.name, "pg_conflict") == 0;
+
+		/*
 		 * _selectTablespace() relies on tablespace-enabled objects in the
 		 * default tablespace to have a tablespace of "" (empty string) versus
 		 * non-tablespace-enabled objects to have a tablespace of NULL.
@@ -17921,7 +18121,7 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 								  .tablespace = tablespace,
 								  .tableam = tableam,
 								  .relkind = tbinfo->relkind,
-								  .owner = tbinfo->rolname,
+								  .owner = conflict_log_table ? NULL : tbinfo->rolname,
 								  .description = reltypename,
 								  .section = tbinfo->postponed_def ?
 								  SECTION_POST_DATA : SECTION_PRE_DATA,
@@ -18479,7 +18679,8 @@ dumpStatisticsExtStats(Archive *fout, const StatsExtInfo *statsextinfo)
 		 *   catalogs.
 		 * - In v18 and older versions, ndistinct and dependencies have a
 		 *   different format that needs translation.
-		 * - In v14 and older versions, inherited does not exist.
+		 * - In v14 and older versions, there is no inherited flag, hence
+		 *   it is deduced from the relation's relkind.
 		 * - In v11 and older versions, there is no pg_stats_ext, hence
 		 *   the logic joins pg_statistic_ext and pg_namespace.
 		 *---------
@@ -18667,9 +18868,20 @@ dumpStatisticsExtStats(Archive *fout, const StatsExtInfo *statsextinfo)
 		for (int i = 0; i < nstats; i++)
 		{
 			TableInfo  *tbinfo = statsextinfo->stattable;
+			const char *inherited;
 
 			if (PQgetisnull(res, i, i_inherited))
 				pg_fatal("inherited cannot be NULL");
+
+			/*
+			 * v14 and older have no inherited flag; only partitioned tables
+			 * store inherited extended statistics there.
+			 */
+			if (fout->remoteVersion >= 150000)
+				inherited = PQgetvalue(res, i, i_inherited);
+			else
+				inherited =
+					(tbinfo->relkind == RELKIND_PARTITIONED_TABLE) ? "t" : "f";
 
 			appendPQExpBufferStr(out,
 								 "SELECT * FROM pg_catalog.pg_restore_extended_stats(\n");
@@ -18687,8 +18899,7 @@ dumpStatisticsExtStats(Archive *fout, const StatsExtInfo *statsextinfo)
 			appendStringLiteralAH(out, statsextinfo->dobj.namespace->dobj.name, fout);
 			appendPQExpBufferStr(out, ",\n\t'statistics_name', ");
 			appendStringLiteralAH(out, statsextinfo->dobj.name, fout);
-			appendNamedArgument(out, fout, "inherited", "boolean",
-								PQgetvalue(res, i, i_inherited));
+			appendNamedArgument(out, fout, "inherited", "boolean", inherited);
 
 			if (!PQgetisnull(res, i, i_ndistinct))
 				appendNamedArgument(out, fout, "n_distinct", "pg_ndistinct",
@@ -19112,12 +19323,15 @@ SequenceItemCmp(const void *p1, const void *p2)
  *
  * Construct a table of sequence information.  This table is sorted by OID for
  * speed in lookup.
+ *
+ * NB: This must be called after all TableDataInfo objects have been created,
+ * since we only gather the data for sequences that have one.
  */
 static void
-collectSequences(Archive *fout)
+collectSequences(Archive *fout, TableInfo *tblinfo, int numTables)
 {
+	PQExpBuffer query = createPQExpBuffer();
 	PGresult   *res;
-	const char *query;
 
 	/*
 	 * Since version 18, we can gather the sequence data in this query with
@@ -19125,24 +19339,54 @@ collectSequences(Archive *fout)
 	 */
 	if (fout->remoteVersion < 180000 ||
 		(!fout->dopt->dumpData && !fout->dopt->sequence_data))
-		query = "SELECT seqrelid, format_type(seqtypid, NULL), "
-			"seqstart, seqincrement, "
-			"seqmax, seqmin, "
-			"seqcache, seqcycle, "
-			"NULL, 'f' "
-			"FROM pg_catalog.pg_sequence "
-			"ORDER BY seqrelid";
+		appendPQExpBufferStr(query,
+							 "SELECT seqrelid, format_type(seqtypid, NULL), "
+							 "seqstart, seqincrement, "
+							 "seqmax, seqmin, "
+							 "seqcache, seqcycle, "
+							 "NULL, 'f' "
+							 "FROM pg_catalog.pg_sequence "
+							 "ORDER BY seqrelid");
 	else
-		query = "SELECT seqrelid, format_type(seqtypid, NULL), "
-			"seqstart, seqincrement, "
-			"seqmax, seqmin, "
-			"seqcache, seqcycle, "
-			"last_value, is_called "
-			"FROM pg_catalog.pg_sequence, "
-			"pg_get_sequence_data(seqrelid) "
-			"ORDER BY seqrelid;";
+	{
+		PQExpBuffer seqoids = createPQExpBuffer();
 
-	res = ExecuteSqlQuery(fout, query, PGRES_TUPLES_OK);
+		/*
+		 * pg_get_sequence_data() must open, lock, and read each sequence, so
+		 * we only call it for the sequences whose data will be dumped.
+		 */
+		appendPQExpBufferChar(seqoids, '{');
+		for (int i = 0; i < numTables; i++)
+		{
+			TableInfo  *tbinfo = &tblinfo[i];
+
+			if (tbinfo->relkind != RELKIND_SEQUENCE || tbinfo->dataObj == NULL)
+				continue;
+
+			if (seqoids->len > 1)	/* do we have more than the '{'? */
+				appendPQExpBufferChar(seqoids, ',');
+			appendPQExpBuffer(seqoids, "%u", tbinfo->dobj.catId.oid);
+		}
+		appendPQExpBufferChar(seqoids, '}');
+
+		appendPQExpBuffer(query,
+						  "SELECT seqrelid, format_type(seqtypid, NULL), "
+						  "seqstart, seqincrement, "
+						  "seqmax, seqmin, "
+						  "seqcache, seqcycle, "
+						  "last_value, is_called "
+						  "FROM pg_catalog.pg_sequence "
+						  "LEFT JOIN (SELECT seqoid, last_value, is_called "
+						  "FROM unnest('%s'::pg_catalog.oid[]) AS src(seqoid), "
+						  "pg_get_sequence_data(seqoid)) d "
+						  "ON seqoid = seqrelid "
+						  "ORDER BY seqrelid",
+						  seqoids->data);
+
+		destroyPQExpBuffer(seqoids);
+	}
+
+	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
 	nsequences = PQntuples(res);
 	sequences = pg_malloc_array(SequenceItem, nsequences);
@@ -19163,6 +19407,7 @@ collectSequences(Archive *fout)
 	}
 
 	PQclear(res);
+	destroyPQExpBuffer(query);
 }
 
 /*
@@ -20258,12 +20503,16 @@ getDependencies(Archive *fout)
 		 * Ordinarily, table rowtypes have implicit dependencies on their
 		 * tables.  However, for a composite type the implicit dependency goes
 		 * the other way in pg_depend; which is the right thing for DROP but
-		 * it doesn't produce the dependency ordering we need. So in that one
-		 * case, we reverse the direction of the dependency.
+		 * it doesn't produce the dependency ordering we need.  The same is
+		 * true for a subscription's conflict log table, which has an internal
+		 * dependency on its subscription for DROP, but must be dumped before
+		 * the subscription in binary-upgrade mode.  So in those cases, we
+		 * reverse the direction of the dependency.
 		 */
 		if (deptype == 'i' &&
 			dobj->objType == DO_TABLE &&
-			refdobj->objType == DO_TYPE)
+			(refdobj->objType == DO_TYPE ||
+			 refdobj->objType == DO_SUBSCRIPTION))
 			addObjectDependency(refdobj, dobj->dumpId);
 		else
 			/* normal case */

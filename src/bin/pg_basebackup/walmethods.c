@@ -120,6 +120,7 @@ dir_open_for_write(WalWriteMethod *wwmethod, const char *pathname,
 	DirectoryMethodData *dir_data = (DirectoryMethodData *) wwmethod;
 	char		tmppath[MAXPGPATH];
 	char	   *filename;
+	int			flags;
 	int			fd;
 	DirectoryMethodFile *f;
 #ifdef HAVE_LIBZ
@@ -143,8 +144,16 @@ dir_open_for_write(WalWriteMethod *wwmethod, const char *pathname,
 	 * the file descriptor is important for dir_sync() method as gzflush()
 	 * does not do any system calls to fsync() to make changes permanent on
 	 * disk.
+	 *
+	 * Compressed files need to be truncated, as we may be reopening a partial
+	 * segment from an earlier run, and the new compressed data can be shorter
+	 * than what is already there.  Non-compressed segments are padded to
+	 * their full size, so this is not a problem for them.
 	 */
-	fd = open(tmppath, O_WRONLY | O_CREAT | PG_BINARY, pg_file_create_mode);
+	flags = O_WRONLY | O_CREAT | PG_BINARY;
+	if (wwmethod->compression_algorithm != PG_COMPRESSION_NONE)
+		flags |= O_TRUNC;
+	fd = open(tmppath, flags, pg_file_create_mode);
 	if (fd < 0)
 	{
 		wwmethod->lasterrno = errno;
@@ -384,7 +393,7 @@ dir_write(Walfile *f, const void *buf, size_t count)
 static int
 dir_close(Walfile *f, WalCloseMethod method)
 {
-	int			r;
+	int			r = -1;
 	DirectoryMethodFile *df = (DirectoryMethodFile *) f;
 	DirectoryMethodData *dir_data = (DirectoryMethodData *) f->wwmethod;
 	char		tmppath[MAXPGPATH];
@@ -413,7 +422,8 @@ dir_close(Walfile *f, WalCloseMethod method)
 		if (LZ4F_isError(compressed))
 		{
 			f->wwmethod->lasterrstring = LZ4F_getErrorName(compressed);
-			return -1;
+			(void) close(df->fd);
+			goto cleanup;
 		}
 
 		errno = 0;
@@ -421,7 +431,8 @@ dir_close(Walfile *f, WalCloseMethod method)
 		{
 			/* If write didn't set errno, assume problem is no disk space */
 			f->wwmethod->lasterrno = errno ? errno : ENOSPC;
-			return -1;
+			(void) close(df->fd);
+			goto cleanup;
 		}
 
 		r = close(df->fd);
@@ -430,7 +441,7 @@ dir_close(Walfile *f, WalCloseMethod method)
 #endif
 		r = close(df->fd);
 
-	if (r == 0)
+	if (r == 0 && method != CLOSE_UNLINK)
 	{
 		/* Build path to the current version of the file */
 		if (method == CLOSE_NORMAL && df->temp_suffix)
@@ -465,18 +476,6 @@ dir_close(Walfile *f, WalCloseMethod method)
 				}
 			}
 		}
-		else if (method == CLOSE_UNLINK)
-		{
-			char	   *filename;
-
-			/* Unlink the file once it's closed */
-			filename = dir_get_file_name(f->wwmethod, df->base.pathname,
-										 df->temp_suffix);
-			snprintf(tmppath, sizeof(tmppath), "%s/%s",
-					 dir_data->basedir, filename);
-			pg_free(filename);
-			r = unlink(tmppath);
-		}
 		else
 		{
 			/*
@@ -497,10 +496,24 @@ dir_close(Walfile *f, WalCloseMethod method)
 		f->wwmethod->lasterrno = errno;
 
 #ifdef USE_LZ4
+cleanup:
 	pg_free(df->lz4buf);
 	/* supports free on NULL */
 	LZ4F_freeCompressionContext(df->ctx);
 #endif
+
+	if (method == CLOSE_UNLINK)
+	{
+		/*
+		 * If unlink fails, report its error if the preceding operations
+		 * succeeded; otherwise, preserve the earlier error.
+		 */
+		if (unlink(df->fullpath) != 0 && r == 0)
+		{
+			f->wwmethod->lasterrno = errno;
+			r = -1;
+		}
+	}
 
 	pg_free(df->base.pathname);
 	pg_free(df->fullpath);

@@ -495,6 +495,9 @@ struct PlannerInfo
 	/* list of PlaceHolderInfos */
 	List	   *placeholder_list;
 
+	/* PHVs made by flatten_join_alias_vars, with phlevelsup = 0 */
+	List	   *join_alias_phvs;
+
 	/* list of AggClauseInfos */
 	List	   *agg_clause_list;
 
@@ -869,7 +872,7 @@ typedef struct PartitionSchemeData *PartitionScheme;
  * populate these fields, for base rels; but someday they might be used for
  * join rels too:
  *
- *		unique_for_rels - list of UniqueRelInfo, each one being a set of other
+ *		unique_for_rels - list of Relid sets, each one being a set of other
  *					rels for which this one has been proven unique
  *		non_unique_for_rels - list of Relid sets, each one being a set of
  *					other rels for which we have tried and failed to prove
@@ -1120,7 +1123,7 @@ typedef struct RelOptInfo
 	/*
 	 * cache space for remembering if we have proven this relation unique
 	 */
-	/* known unique for these other relid set(s) given in UniqueRelInfo(s) */
+	/* known unique for these other relid set(s) */
 	List	   *unique_for_rels;
 	/* known not unique for these set(s) */
 	List	   *non_unique_for_rels;
@@ -1904,16 +1907,35 @@ typedef struct PathTarget
  * avoid recalculations, but mostly to ensure that the estimated rowcount
  * is in fact the same for every such path.
  *
- * Note: ppi_clauses is only used in ParamPathInfos for base relation paths;
+ * ppi_req_outer, which is the lookup key for ParamPathInfo, is currently
+ * the only field that is guaranteed to be valid in all cases.
+ *
+ * ppi_rows is maintained for base rels and join rels, but it's not presently
+ * meaningful for append relations nor for wrapper paths.  We copy it into
+ * parameterized Paths formed for base and join rels, but append paths and
+ * wrapper paths compute their rows estimates independently of it.
+ *
+ * ppi_clauses is the set of join clauses that could be evaluated at the
+ * given relation given the specified outer rels as parameter sources.
+ * ppi_clauses is only used in ParamPathInfos for base relation paths;
  * in join cases it's NIL because the set of relevant clauses varies depending
  * on how the join is formed.  The relevant clauses will appear in each
  * parameterized join path's joinrestrictinfo list, instead.  ParamPathInfos
- * for append relations don't bother with this, either.
+ * for append relations likewise set ppi_clauses to NIL, mainly because
+ * there could be a join underneath, rendering the append's clause set just
+ * as variable as the join's is.  The exception is that create_append_path
+ * uses get_baserel_parampathinfo for an appendrel that is a baserel; its
+ * ppi_clauses can then include clauses that no child path enforces, such as
+ * one derived from an EquivalenceClass member that also references another
+ * rel and so has no child version.
  *
  * ppi_serials is the set of rinfo_serial numbers for quals that are enforced
- * by this path.  As with ppi_clauses, it's only maintained for baserels.
- * (We could construct it on-the-fly from ppi_clauses, but it seems better
- * to materialize a copy.)
+ * by this path.  As with ppi_clauses, it's only maintained for baserels, and
+ * for a baserel appendrel it can likewise claim clauses that are not really
+ * enforced.  (We could construct it on-the-fly from ppi_clauses, but it seems
+ * better to materialize a copy.)  Use get_param_path_clause_serials() to
+ * compute the set of rinfo_serial numbers for a Path that might not be for a
+ * baserel.
  */
 typedef struct ParamPathInfo
 {
@@ -2985,7 +3007,10 @@ typedef struct RestrictInfo
 	/* eval cost of clause; -1 if not yet set */
 	QualCost	eval_cost pg_node_attr(equal_ignore);
 
-	/* selectivity for "normal" (JOIN_INNER) semantics; -1 if not yet set */
+	/*
+	 * selectivity for "normal" (JOIN_INNER) semantics; -1 if not yet set; >1
+	 * means a redundant clause
+	 */
 	Selectivity norm_selec pg_node_attr(equal_ignore);
 	/* selectivity for outer join semantics; -1 if not yet set */
 	Selectivity outer_selec pg_node_attr(equal_ignore);
@@ -3165,8 +3190,7 @@ typedef struct PlaceHolderVar
  * join_info_list member are only LEFT, FULL, SEMI, or ANTI.
  *
  * ojrelid is the RT index of the join RTE representing this outer join,
- * if there is one.  It is zero when jointype is INNER or SEMI, and can be
- * zero for jointype ANTI (if the join was transformed from a SEMI join).
+ * if there is one.  It is zero when jointype is INNER or SEMI.
  * One use for this field is that when constructing the output targetlist of a
  * join relation that implements this OJ, we add ojrelid to the varnullingrels
  * and phnullingrels fields of nullable (RHS) output columns, so that the
@@ -3618,6 +3642,9 @@ typedef struct SemiAntiJoinFactors
  *		RIGHT_ANTI/inner_unique joins)
  * param_source_rels are OK targets for parameterization of result paths
  * pgs_mask is a bitmask of PGS_* constants to limit the join strategy
+ * ojrelids are the outer joins computed at this join (sjinfo's own OJ, if
+ *		any, plus any pushed-down OJs completed here); input paths must not
+ *		be parameterized by any of these
  */
 typedef struct JoinPathExtraData
 {
@@ -3628,6 +3655,7 @@ typedef struct JoinPathExtraData
 	SemiAntiJoinFactors semifactors;
 	Relids		param_source_rels;
 	uint64		pgs_mask;
+	Relids		ojrelids;
 } JoinPathExtraData;
 
 /*
@@ -3827,36 +3855,5 @@ typedef struct AggTransInfo
 	Datum		initValue pg_node_attr(read_write_ignore);
 	bool		initValueIsNull;
 } AggTransInfo;
-
-/*
- * UniqueRelInfo caches a fact that a relation is unique when being joined
- * to other relation(s).
- */
-typedef struct UniqueRelInfo
-{
-	pg_node_attr(no_copy_equal, no_read, no_query_jumble)
-
-	NodeTag		type;
-
-	/*
-	 * The relation in consideration is unique when being joined with this set
-	 * of other relation(s).
-	 */
-	Relids		outerrelids;
-
-	/*
-	 * The relation in consideration is unique when considering only clauses
-	 * suitable for self-join (passed split_selfjoin_quals()).
-	 */
-	bool		self_join;
-
-	/*
-	 * Additional clauses from a baserestrictinfo list that were used to prove
-	 * the uniqueness.   We cache it for the self-join checking procedure: a
-	 * self-join can be removed if the outer relation contains strictly the
-	 * same set of clauses.
-	 */
-	List	   *extra_clauses;
-} UniqueRelInfo;
 
 #endif							/* PATHNODES_H */

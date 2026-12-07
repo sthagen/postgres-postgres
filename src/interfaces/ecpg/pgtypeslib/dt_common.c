@@ -1069,7 +1069,7 @@ GetCurrentDateTime(struct tm *tm)
 }
 
 void
-dt2time(double jd, int *hour, int *min, int *sec, fsec_t *fsec)
+dt2time(timestamp jd, int *hour, int *min, int *sec, fsec_t *fsec)
 {
 	int64		time;
 
@@ -2071,7 +2071,7 @@ DecodeDateTime(char **field, int *ftype, int nf,
 									return -1;
 
 								tmask |= DTK_TIME_M;
-								dt2time((time * USECS_PER_DAY), &tm->tm_hour, &tm->tm_min, &tm->tm_sec, fsec);
+								dt2time((timestamp) (time * USECS_PER_DAY), &tm->tm_hour, &tm->tm_min, &tm->tm_sec, fsec);
 							}
 							break;
 
@@ -2483,7 +2483,7 @@ pgtypes_defmt_scan(union un_fmt_comb *scan_val, int scan_type, char **pstr, char
 	char	   *strtol_end = NULL;
 
 	while (**pstr == ' ')
-		pstr++;
+		(*pstr)++;
 	pstr_end = find_end_token(*pstr, pfmt);
 	if (!pstr_end)
 	{

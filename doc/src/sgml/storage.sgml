@@ -174,7 +174,9 @@ last started with</entry>
   Unix-domain socket directory path (could be empty),
   first valid listen_address (IP address or <literal>*</literal>, or empty if
   not listening on TCP),
-  and shared memory segment ID
+  shared memory segment key and ID (empty on Windows),
+  and postmaster status (<literal>starting</literal>, <literal>ready</literal>,
+  <literal>standby</literal>, or <literal>stopping</literal>)
   (this file is not present after server shutdown)</entry>
 </row>
 
@@ -1011,12 +1013,12 @@ data. Empty in ordinary tables.</entry>
    <entry>t_cid</entry>
    <entry>CommandId</entry>
    <entry>4 bytes</entry>
-   <entry>insert and/or delete CID stamp (overlays with t_xvac)</entry>
+   <entry>insert and/or delete CID stamp</entry>
   </row>
   <row>
    <entry>t_xvac</entry>
    <entry>TransactionId</entry>
-   <entry>4 bytes</entry>
+   <entry>4 bytes (overlays t_cid)</entry>
    <entry>XID for VACUUM operation moving a row version</entry>
   </row>
   <row>

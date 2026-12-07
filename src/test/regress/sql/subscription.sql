@@ -107,11 +107,29 @@ CREATE SUBSCRIPTION regress_testsub5 CONNECTION 'i_dont_exist=param' PUBLICATION
 -- connecting, so this is reliable and safe)
 CREATE SUBSCRIPTION regress_testsub5 CONNECTION 'port=-1' PUBLICATION testpub;
 
+-- Unsafe options are permitted (but connections will fail).
+CREATE SUBSCRIPTION regress_unsafesub CONNECTION 'dbname=regress_doesnotexist sslkeylogfile=./noexist/log' PUBLICATION foo WITH (connect = false);
+ALTER SUBSCRIPTION regress_unsafesub CONNECTION 'dbname=regress_doesnotexist sslkeylogfile=./noexist/log';
+
+-- DROP performs a connection too, which should be prevented until we fix it.
+DROP SUBSCRIPTION regress_unsafesub;
+ALTER SUBSCRIPTION regress_unsafesub SET (slot_name = NONE);
+DROP SUBSCRIPTION regress_unsafesub;
+
+-- fail, can't put unsafe options in the connection string when connecting
+CREATE SUBSCRIPTION regress_unsafesub CONNECTION 'password=foo sslkeylogfile=./noexist/log' PUBLICATION foo WITH (create_slot = false);
+CREATE SUBSCRIPTION regress_unsafesub CONNECTION 'password=foo oauth_client_id=abcd' PUBLICATION foo WITH (create_slot = false);
+
 CREATE FOREIGN DATA WRAPPER test_fdw;
 CREATE SERVER test_server FOREIGN DATA WRAPPER test_fdw;
 
 GRANT CREATE ON DATABASE REGRESSION TO regress_subscription_user3;
 SET SESSION AUTHORIZATION regress_subscription_user3;
+
+-- ensure unsafe rules/restrictions apply to unprivileged users as well
+CREATE SUBSCRIPTION regress_unsafesub CONNECTION 'password=foo sslkeylogfile=./noexist/log' PUBLICATION foo WITH (create_slot = false);
+CREATE SUBSCRIPTION regress_unsafesub CONNECTION 'password=foo sslkeylogfile=./noexist/log' PUBLICATION foo WITH (connect = false, slot_name = NONE); -- works
+DROP SUBSCRIPTION regress_unsafesub;
 
 -- fail, need USAGE privileges on server
 CREATE SUBSCRIPTION regress_testsub6 SERVER test_server PUBLICATION testpub WITH (slot_name = NONE, connect = false);
@@ -586,6 +604,13 @@ ALTER SUBSCRIPTION regress_conflict_test2 SET (conflict_log_destination = 'table
 SELECT subconflictlogdest, subconflictlogrelid = :old_relid AS relid_unchanged
 FROM pg_subscription WHERE subname = 'regress_conflict_test2';
 
+-- fail - transition from 'table' to 'log' with two_phase requires a disabled subscription
+BEGIN;
+ALTER SUBSCRIPTION regress_conflict_test2 SET (two_phase = true);
+ALTER SUBSCRIPTION regress_conflict_test2 ENABLE;
+ALTER SUBSCRIPTION regress_conflict_test2 SET (conflict_log_destination = 'log');
+ROLLBACK;
+
 -- transition from 'table' to 'log'
 -- should drop the table and clear subconflictlogrelid
 ALTER SUBSCRIPTION regress_conflict_test2 SET (conflict_log_destination = 'log');
@@ -636,14 +661,23 @@ DROP TABLE :clt1;
 ALTER SUBSCRIPTION regress_conflict_test1 DISABLE;
 ALTER SUBSCRIPTION regress_conflict_test1 SET (slot_name = NONE);
 
+-- fail - objects depending on the conflict log table need CASCADE
+CREATE VIEW regress_clt_view AS SELECT relid FROM :clt1;
+\set VERBOSITY sqlstate
+ALTER SUBSCRIPTION regress_conflict_test1 SET (conflict_log_destination = 'log');
+DROP SUBSCRIPTION regress_conflict_test1;
+DROP SUBSCRIPTION regress_conflict_test1 RESTRICT;
+\set VERBOSITY default
+
 -- Verify the table OID for reap check
 SELECT 'pg_conflict.pg_conflict_log_' || oid AS internal_tablename FROM pg_subscription WHERE subname = 'regress_conflict_test1' \gset
 
 SET client_min_messages = WARNING;
-DROP SUBSCRIPTION regress_conflict_test1;
+DROP SUBSCRIPTION regress_conflict_test1 CASCADE;
 
 -- should return NULL, meaning the conflict log table was reaped via dependency
 SELECT to_regclass(:'internal_tablename');
+SELECT to_regclass('regress_clt_view');
 
 --
 -- Additional Namespace and Table Protection Tests
@@ -729,3 +763,7 @@ DROP ROLE regress_subscription_user;
 DROP ROLE regress_subscription_user2;
 DROP ROLE regress_subscription_user3;
 DROP ROLE regress_subscription_user_dummy;
+
+-- Any subscriptions left behind will make it difficult to drop the regression
+-- database, and not every buildfarm animal will catch that.
+\dRs

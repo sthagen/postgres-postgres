@@ -116,6 +116,11 @@ static uint8 curinsert_flags = 0;
 static XLogRecData hdr_rdt;
 static char *hdr_scratch = NULL;
 
+#ifdef USE_ZSTD
+/* Compression context reused for zstd-compressed full-page images. */
+static ZSTD_CCtx *zstd_cctx = NULL;
+#endif
+
 #define SizeOfXlogOrigin	(sizeof(ReplOriginId) + sizeof(char))
 #define SizeOfXLogTransactionId	(sizeof(TransactionId) + sizeof(char))
 
@@ -716,8 +721,13 @@ XLogRecordAssemble(RmgrId rmid, uint8 info,
 		/*
 		 * If needs_backup is true or WAL checking is enabled for current
 		 * resource manager, log a full-page write for the current block.
+		 *
+		 * Do not force an image for a REGBUF_NO_CHANGE buffer.
 		 */
-		include_image = needs_backup || (info & XLR_CHECK_CONSISTENCY) != 0;
+		if (regbuf->flags & REGBUF_NO_CHANGE)
+			include_image = needs_backup;
+		else
+			include_image = needs_backup || (info & XLR_CHECK_CONSISTENCY) != 0;
 
 		if (include_image)
 		{
@@ -730,16 +740,13 @@ XLogRecordAssemble(RmgrId rmid, uint8 info,
 			 */
 			if (regbuf->flags & REGBUF_STANDARD)
 			{
-				/* Assume we can omit data between pd_lower and pd_upper */
-				uint16		lower = ((const PageHeaderData *) page)->pd_lower;
-				uint16		upper = ((const PageHeaderData *) page)->pd_upper;
+				const PageHeaderData *phdr = (const PageHeaderData *) page;
 
-				if (lower >= SizeOfPageHeaderData &&
-					upper > lower &&
-					upper <= BLCKSZ)
+				/* Assume we can omit data between pd_lower and pd_upper */
+				if (PageFreeSpaceBoundsAreValid(page))
 				{
-					bimg.hole_offset = lower;
-					cbimg.hole_length = upper - lower;
+					bimg.hole_offset = phdr->pd_lower;
+					cbimg.hole_length = phdr->pd_upper - phdr->pd_lower;
 				}
 				else
 				{
@@ -1063,8 +1070,21 @@ XLogCompressBackupBlock(const PageData *page, uint16 hole_offset, uint16 hole_le
 
 		case WAL_COMPRESSION_ZSTD:
 #ifdef USE_ZSTD
-			len = ZSTD_compress(dest, COMPRESS_BUFSIZE, source, orig_len,
-								ZSTD_CLEVEL_DEFAULT);
+			if (zstd_cctx == NULL)
+				zstd_cctx = ZSTD_createCCtx();
+
+			/*
+			 * We may be in a critical section, so skip if the context
+			 * allocation failed.
+			 */
+			if (zstd_cctx == NULL)
+			{
+				len = -1;
+				break;
+			}
+
+			len = ZSTD_compressCCtx(zstd_cctx, dest, COMPRESS_BUFSIZE,
+									source, orig_len, ZSTD_CLEVEL_DEFAULT);
 			if (ZSTD_isError(len))
 				len = -1;		/* failure */
 #else

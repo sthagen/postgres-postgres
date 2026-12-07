@@ -413,16 +413,16 @@ pgstat_tracks_io_object(BackendType bktype, IOObject io_object,
 		return false;
 
 	/*
-	 * In core Postgres, only regular backends and WAL Sender processes
-	 * executing queries will use local buffers and operate on temporary
-	 * relations. Parallel workers will not use local buffers (see
-	 * InitLocalBuffers()); however, extensions leveraging background workers
-	 * have no such limitation, so track IO on IOOBJECT_TEMP_RELATION for
-	 * BackendType B_BG_WORKER.
+	 * In core Postgres, only regular backends, WAL Sender processes executing
+	 * queries and standalone backends (single-user mode) will use local
+	 * buffers and operate on temporary relations. Parallel workers will not
+	 * use local buffers (see InitLocalBuffers()); however, extensions
+	 * leveraging background workers have no such limitation, so track IO on
+	 * IOOBJECT_TEMP_RELATION for BackendType B_BG_WORKER.
 	 */
 	no_temp_rel = bktype == B_AUTOVAC_LAUNCHER || bktype == B_BG_WRITER ||
 		bktype == B_CHECKPOINTER || bktype == B_AUTOVAC_WORKER ||
-		bktype == B_STANDALONE_BACKEND || bktype == B_STARTUP ||
+		bktype == B_STARTUP ||
 		bktype == B_WAL_SUMMARIZER || bktype == B_WAL_WRITER ||
 		bktype == B_WAL_RECEIVER;
 
@@ -525,9 +525,11 @@ pgstat_tracks_io_op(BackendType bktype, IOObject io_object,
 		return false;
 
 	/*
-	 * Some BackendTypes do not perform reads with IOOBJECT_WAL.
+	 * Some BackendTypes do not perform reads with IOOBJECT_WAL, either from a
+	 * WAL file or from the WAL buffers.
 	 */
-	if (io_object == IOOBJECT_WAL && io_op == IOOP_READ &&
+	if (io_object == IOOBJECT_WAL &&
+		(io_op == IOOP_READ || io_op == IOOP_HIT) &&
 		(bktype == B_WAL_RECEIVER || bktype == B_BG_WRITER ||
 		 bktype == B_AUTOVAC_LAUNCHER || bktype == B_AUTOVAC_WORKER ||
 		 bktype == B_DATACHECKSUMSWORKER_LAUNCHER ||
@@ -567,7 +569,8 @@ pgstat_tracks_io_op(BackendType bktype, IOObject io_object,
 		return false;
 
 	if (io_object == IOOBJECT_WAL && io_context == IOCONTEXT_NORMAL &&
-		!(io_op == IOOP_WRITE || io_op == IOOP_READ || io_op == IOOP_FSYNC))
+		!(io_op == IOOP_WRITE || io_op == IOOP_READ || io_op == IOOP_FSYNC ||
+		  io_op == IOOP_HIT))
 		return false;
 
 	/*

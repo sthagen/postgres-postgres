@@ -1038,7 +1038,7 @@ SlabCheck(MemoryContext context)
 {
 	SlabContext *slab = (SlabContext *) context;
 	int			i;
-	int			nblocks = 0;
+	int			nblocks PG_USED_FOR_ASSERTS_ONLY = 0;
 	const char *name = slab->header.name;
 	dlist_iter	iter;
 
@@ -1167,7 +1167,7 @@ SlabCheck(MemoryContext context)
 
 					/* check the sentinel byte is intact */
 					Assert(slab->chunkSize < (slab->fullChunkSize - Slab_CHUNKHDRSZ));
-					if (!sentinel_ok(chunk, Slab_CHUNKHDRSZ + slab->chunkSize))
+					if (!sentinel_ok(MemoryChunkGetPointer(chunk), slab->chunkSize))
 						elog(WARNING, "problem in slab %s: detected write past chunk end in block %p, chunk %p",
 							 name, block, chunk);
 				}

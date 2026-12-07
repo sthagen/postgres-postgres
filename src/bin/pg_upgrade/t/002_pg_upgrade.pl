@@ -38,6 +38,24 @@ sub generate_db
 		"created database with ASCII characters from $from_char to $to_char");
 }
 
+sub generate_unsafe_foreign_connections
+{
+	my ($node, $dbname) = @_;
+
+	# XXX ALTER ... ENABLE stresses the PG17-era subscription upgrade with
+	# unsafe options, but it also fills the server logs with failure messages
+	# from the apply bgworkers.
+	$node->safe_psql(
+		$dbname, qq{
+		CREATE SUBSCRIPTION regress_upgrade_sub_unsafe
+			   CONNECTION 'dbname=regress_doesnotexist sslkeylogfile=./noexist/log'
+			   PUBLICATION foo
+			   WITH (connect = false);
+
+		ALTER SUBSCRIPTION regress_upgrade_sub_unsafe ENABLE;
+	});
+}
+
 # Filter the contents of a dump before its use in a content comparison for
 # upgrade testing. This returns the path to the filtered dump.
 sub filter_dump
@@ -309,6 +327,10 @@ else
 			"--outputdir=$outputdir"
 		],
 		'regression tests in old instance');
+
+	# CVE-2026-14661: push some unsafe options into subscriptions to ensure
+	# that upgrade doesn't fall over if they're encountered.
+	generate_unsafe_foreign_connections($oldnode, 'regression');
 }
 
 # Checks for 8-byte OIDs
@@ -551,7 +573,7 @@ SKIP:
 		'run of pg_upgrade --check with old instance running');
 }
 
-# Create an invalid database, will be deleted below
+# Create an invalid database
 $oldnode->safe_psql(
 	'postgres', qq(
   CREATE DATABASE regression_invalid;
@@ -559,61 +581,6 @@ $oldnode->safe_psql(
 ));
 
 # Upgrade the instance.
-$oldnode->stop;
-
-# Cause a failure at the start of pg_upgrade, this should create the logging
-# directory pg_upgrade_output.d but leave it around.  Keep --check for an
-# early exit.
-command_checks_all(
-	[
-		'pg_upgrade', '--no-sync',
-		'--old-datadir' => $oldnode->data_dir,
-		'--new-datadir' => $newnode->data_dir,
-		'--old-bindir' => $oldbindir . '/does/not/exist/',
-		'--new-bindir' => $newbindir,
-		'--socketdir' => $newnode->host,
-		'--old-port' => $oldnode->port,
-		'--new-port' => $newnode->port,
-		$mode, '--check',
-	],
-	1,
-	[qr{check for ".*?does/not/exist" failed}],
-	[],
-	'run of pg_upgrade --check for new instance with incorrect binary path');
-ok(-d $newnode->data_dir . "/pg_upgrade_output.d",
-	"pg_upgrade_output.d/ not removed after pg_upgrade failure");
-rmtree($newnode->data_dir . "/pg_upgrade_output.d");
-
-# Check that pg_upgrade aborts when encountering an invalid database
-# (However, versions that were out of support by commit c66a7d75e652 don't
-# know how to do this, so skip this test there.)
-SKIP:
-{
-	skip "database invalidation not implemented", 1
-	  if $oldnode->pg_version < 11;
-
-	command_checks_all(
-		[
-			'pg_upgrade', '--no-sync',
-			'--old-datadir' => $oldnode->data_dir,
-			'--new-datadir' => $newnode->data_dir,
-			'--old-bindir' => $oldbindir,
-			'--new-bindir' => $newbindir,
-			'--socketdir' => $newnode->host,
-			'--old-port' => $oldnode->port,
-			'--new-port' => $newnode->port,
-			$mode, '--check',
-		],
-		1,
-		[qr/datconnlimit/],
-		[qr/^$/],
-		'invalid database causes failure');
-	rmtree($newnode->data_dir . "/pg_upgrade_output.d");
-}
-
-# And drop it, so we can continue
-$oldnode->start;
-$oldnode->safe_psql('postgres', 'DROP DATABASE regression_invalid');
 $oldnode->stop;
 
 # --check command works here, cleans up pg_upgrade_output.d.
@@ -696,6 +663,11 @@ $result = $newnode->safe_psql(
 is( $result,
 	"$original_encoding|$original_provider|$original_datcollate|$original_datctype|$original_datlocale",
 	"check that locales in new cluster match original cluster");
+
+# Test that the invalid database was not upgraded.
+$result = $newnode->safe_psql('postgres',
+	"SELECT count(*) FROM pg_database WHERE datname='regression_invalid'");
+is($result, "0", "check that the invalid database is not upgraded");
 
 # Second dump from the upgraded instance.
 @dump_command = (

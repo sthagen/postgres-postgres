@@ -70,12 +70,21 @@ DROP SUBSCRIPTION [ IF EXISTS ] <replaceable class="parameter">name</replaceable
 
    <varlistentry>
     <term><literal>CASCADE</literal></term>
-    <term><literal>RESTRICT</literal></term>
-
     <listitem>
      <para>
-      These key words do not have any effect, since there are no dependencies
-      on subscriptions.
+      Automatically drop objects that depend on the subscription's conflict
+      log table (such as views), and in turn all objects that depend on those
+      objects (see <xref linkend="ddl-depend"/>).
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><literal>RESTRICT</literal></term>
+    <listitem>
+     <para>
+      Refuse to drop the subscription if any objects depend on its conflict
+      log table.  This is the default.
      </para>
     </listitem>
    </varlistentry>
@@ -118,11 +127,19 @@ DROP SUBSCRIPTION [ IF EXISTS ] <replaceable class="parameter">name</replaceable
   </para>
 
   <para>
-   If a conflict log table exists for the subscription (that is, when
-   <link linkend="sql-createsubscription-params-with-conflict-log-destination">
+   If <link linkend="sql-createsubscription-params-with-conflict-log-destination">
    <literal>conflict_log_destination</literal></link> is set to <literal>table</literal>
-   or <literal>all</literal>), <command>DROP SUBSCRIPTION</command> automatically drops
-   the associated conflict log table.
+   or <literal>all</literal>, the subscription has an associated conflict log
+   table, which <command>DROP SUBSCRIPTION</command> drops along with the
+   subscription. However, <command>DROP SUBSCRIPTION</command> cannot be
+   executed while the subscription has prepared transactions (see
+   <link linkend="sql-createsubscription-params-with-two-phase"><literal>two_phase</literal></link>),
+   because such a transaction may hold a lock on the conflict log table that is
+   released only when the apply worker processes the corresponding
+   <command>COMMIT PREPARED</command> or <command>ROLLBACK PREPARED</command>.
+   Resolve these transactions first (see
+   <link linkend="view-pg-prepared-xacts"><structname>pg_prepared_xacts</structname></link>)
+   before dropping the subscription.
   </para>
  </refsect1>
 

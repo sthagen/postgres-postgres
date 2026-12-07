@@ -19,6 +19,7 @@
 #include "access/table.h"
 #include "access/twophase.h"
 #include "access/xact.h"
+#include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
 #include "catalog/dependency.h"
 #include "catalog/indexing.h"
@@ -89,6 +90,12 @@
 #define IsSet(val, bits)  (((val) & (bits)) == (bits))
 
 /*
+ * This will be set by the pg_upgrade_support function --
+ * binary_upgrade_set_next_pg_subscription_oid().
+ */
+Oid			binary_upgrade_next_pg_subscription_oid = InvalidOid;
+
+/*
  * Structure to hold a bitmap representing the user-provided CREATE/ALTER
  * SUBSCRIPTION command options and the parsed/default values of each of them.
  */
@@ -150,7 +157,9 @@ static bool alter_sub_conflict_log_dest(Subscription *sub,
 										ConflictLogDest newlogdest,
 										Oid *conflicttablerelid);
 static void drop_sub_conflict_log_table(Oid subid, char *subname,
-										Oid subconflictlogrelid);
+										Oid subconflictlogrelid,
+										DropBehavior behavior,
+										bool is_drop_sub);
 
 /*
  * Common option parsing function for CREATE and ALTER SUBSCRIPTION commands.
@@ -846,8 +855,21 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 	memset(values, 0, sizeof(values));
 	memset(nulls, false, sizeof(nulls));
 
-	subid = GetNewOidWithIndex(rel, SubscriptionObjectIndexId,
-							   Anum_pg_subscription_oid);
+	/* Use binary-upgrade override for pg_subscription.oid? */
+	if (IsBinaryUpgrade)
+	{
+		if (!OidIsValid(binary_upgrade_next_pg_subscription_oid))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("pg_subscription OID value not set when in binary upgrade mode")));
+
+		subid = binary_upgrade_next_pg_subscription_oid;
+		binary_upgrade_next_pg_subscription_oid = InvalidOid;
+	}
+	else
+		subid = GetNewOidWithIndex(rel, SubscriptionObjectIndexId,
+								   Anum_pg_subscription_oid);
+
 	values[Anum_pg_subscription_oid - 1] = ObjectIdGetDatum(subid);
 	values[Anum_pg_subscription_subdbid - 1] = ObjectIdGetDatum(MyDatabaseId);
 	values[Anum_pg_subscription_subskiplsn - 1] = LSNGetDatum(InvalidXLogRecPtr);
@@ -901,12 +923,30 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 		CStringGetTextDatum(ConflictLogDestNames[opts.conflictlogdest]);
 
 	/*
-	 * We create the conflict log table here, if required, so that its
-	 * relation OID can be stored when inserting the pg_subscription tuple
-	 * below.
+	 * Create the conflict log table here, if required, so that its relation
+	 * OID can be stored when inserting the pg_subscription tuple below. In
+	 * binary-upgrade mode, the table was already restored earlier in the dump
+	 * with its original OID and filenode, so look it up and reuse it.
 	 */
 	if (CONFLICTS_LOGGED_TO_TABLE(opts.conflictlogdest))
-		logrelid = create_conflict_log_table(subid, stmt->subname, owner);
+	{
+		if (IsBinaryUpgrade)
+		{
+			char		relname[NAMEDATALEN];
+
+			snprintf(relname, NAMEDATALEN, CONFLICT_LOG_RELATION_NAME_FMT,
+					 subid);
+			logrelid = get_relname_relid(relname, PG_CONFLICT_NAMESPACE);
+			if (!OidIsValid(logrelid))
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_TABLE),
+						 errmsg("could not find conflict log table \"%s\" when in binary upgrade mode",
+								get_qualified_objname(PG_CONFLICT_NAMESPACE,
+													  relname))));
+		}
+		else
+			logrelid = create_conflict_log_table(subid, stmt->subname, owner);
+	}
 
 	/* Store table OID in the catalog. */
 	values[Anum_pg_subscription_subconflictlogrelid - 1] =
@@ -1023,9 +1063,9 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 				relid = RangeVarGetRelid(rv, AccessShareLock, false);
 				relkind = get_rel_relkind(relid);
 
-				/* Check for supported relkind. */
-				CheckSubscriptionRelkind(relkind, pubrelinfo->relkind,
-										 rv->schemaname, rv->relname);
+				/* Check that the relation can be replicated into. */
+				CheckSubscriptionTargetRel(relid, pubrelinfo->relkind,
+										   rv->schemaname, rv->relname);
 				has_tables |= (relkind != RELKIND_SEQUENCE);
 				AddSubscriptionRelState(subid, relid, relation_state,
 										InvalidXLogRecPtr, true);
@@ -1223,9 +1263,9 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 			relid = RangeVarGetRelid(rv, AccessShareLock, false);
 			relkind = get_rel_relkind(relid);
 
-			/* Check for supported relkind. */
-			CheckSubscriptionRelkind(relkind, pubrelinfo->relkind,
-									 rv->schemaname, rv->relname);
+			/* Check that the relation can be replicated into. */
+			CheckSubscriptionTargetRel(relid, pubrelinfo->relkind,
+									   rv->schemaname, rv->relname);
 
 			pubrel_local_oids[off++] = relid;
 
@@ -1495,8 +1535,8 @@ AlterSubscription_refresh_seq(Subscription *sub, char *conninfo)
 }
 
 /*
- * Common checks for altering failover, two_phase, and retain_dead_tuples
- * options.
+ * Common checks for altering failover, two_phase, retain_dead_tuples, and
+ * conflict_log_destination options.
  */
 static void
 CheckAlterSubOption(Subscription *sub, const char *option,
@@ -1504,13 +1544,17 @@ CheckAlterSubOption(Subscription *sub, const char *option,
 {
 	Assert(strcmp(option, "failover") == 0 ||
 		   strcmp(option, "two_phase") == 0 ||
-		   strcmp(option, "retain_dead_tuples") == 0);
+		   strcmp(option, "retain_dead_tuples") == 0 ||
+		   strcmp(option, "conflict_log_destination") == 0);
 
 	/*
-	 * Altering the retain_dead_tuples option does not update the slot on the
-	 * publisher.
+	 * Only the failover and two_phase options change the slot on the
+	 * publisher. Altering retain_dead_tuples or conflict_log_destination does
+	 * not.
 	 */
-	Assert(!slot_needs_update || strcmp(option, "retain_dead_tuples") != 0);
+	if (slot_needs_update)
+		Assert(strcmp(option, "failover") == 0 ||
+			   strcmp(option, "two_phase") == 0);
 
 	/*
 	 * Do not allow changing the option if the subscription is enabled. This
@@ -1555,6 +1599,10 @@ CheckAlterSubOption(Subscription *sub, const char *option,
 	 * avoid the race conditions described above, but we maintain the
 	 * restriction for both enable and disable operations for the sake of
 	 * consistency.
+	 *
+	 * Also, when two_phase is enabled, do not allow changing the
+	 * conflict_log_destination option to 'log' when the subscription is
+	 * enabled; see AlterSubscription() and DropSubscription() for details.
 	 */
 	if (sub->enabled)
 		ereport(ERROR,
@@ -1620,7 +1668,8 @@ alter_sub_conflict_log_dest(Subscription *sub, ConflictLogDest oldlogdest,
 		if (!want_table)
 		{
 			drop_sub_conflict_log_table(sub->oid, sub->name,
-										sub->conflictlogrelid);
+										sub->conflictlogrelid, DROP_RESTRICT,
+										false);
 			update_relid = true;
 		}
 	}
@@ -1963,12 +2012,19 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 								 errmsg("cannot disable \"two_phase\" when prepared transactions exist"),
 								 errhint("Resolve these transactions and try again.")));
 
-					/* Change system catalog accordingly */
-					values[Anum_pg_subscription_subtwophasestate - 1] =
-						CharGetDatum(opts.twophase ?
-									 LOGICALREP_TWOPHASE_STATE_PENDING :
-									 LOGICALREP_TWOPHASE_STATE_DISABLED);
-					replaces[Anum_pg_subscription_subtwophasestate - 1] = true;
+					/*
+					 * Change system catalog accordingly, but do not reset the
+					 * state to PENDING if two_phase is already enabled.
+					 */
+					if (!(opts.twophase &&
+						  sub->twophasestate == LOGICALREP_TWOPHASE_STATE_ENABLED))
+					{
+						values[Anum_pg_subscription_subtwophasestate - 1] =
+							CharGetDatum(opts.twophase ?
+										 LOGICALREP_TWOPHASE_STATE_PENDING :
+										 LOGICALREP_TWOPHASE_STATE_DISABLED);
+						replaces[Anum_pg_subscription_subtwophasestate - 1] = true;
+					}
 				}
 
 				if (IsSet(opts.specified_opts, SUBOPT_FAILOVER))
@@ -2102,6 +2158,57 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 					{
 						bool		update_relid;
 						Oid			relid = InvalidOid;
+
+						/*
+						 * Similar to DropSubscription(), when two_phase is
+						 * enabled, changing to 'log' drops the conflict log
+						 * table, which can be blocked forever if a prepared
+						 * transaction of the subscription holds a lock on it.
+						 * So allow it only when the subscription is disabled,
+						 * no worker is running, and there are no prepared
+						 * transactions.
+						 *
+						 * XXX Another option would be to allow this on an
+						 * enabled subscription by restarting its workers. We
+						 * chose to require the subscription to be disabled
+						 * instead, following the precedent of existing
+						 * options such as two_phase and retain_dead_tuples
+						 * (see CheckAlterSubOption()).
+						 */
+						if (CONFLICTS_LOGGED_TO_TABLE(old_dest) &&
+							!CONFLICTS_LOGGED_TO_TABLE(opts.conflictlogdest) &&
+							sub->twophasestate != LOGICALREP_TWOPHASE_STATE_DISABLED)
+						{
+							CheckAlterSubOption(sub, "conflict_log_destination",
+												false, isTopLevel);
+
+							/*
+							 * Note that workers may still survive even if the
+							 * subscription has been disabled.
+							 *
+							 * Ensure workers have already exited to avoid
+							 * getting prepared transactions while we are
+							 * dropping the conflict log table.
+							 */
+							if (logicalrep_workers_find(subid, true, true))
+								ereport(ERROR,
+										(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+										 errmsg("cannot alter option \"%s\" when logical replication worker is still running",
+												"conflict_log_destination"),
+										 errhint("Try again after some time.")));
+
+							/*
+							 * Disallow the operation when a prepared
+							 * transaction exists.
+							 */
+							if (LookupGXactBySubid(subid))
+								ereport(ERROR,
+										(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+										 errmsg("cannot alter option \"%s\" when prepared transactions exist",
+												"conflict_log_destination"),
+										 errdetail("Dropping the conflict log table requires a lock that a prepared transaction of this subscription may be holding."),
+										 errhint("Resolve these transactions and try again.")));
+						}
 
 						values[Anum_pg_subscription_subconflictlogdest - 1] =
 							CStringGetTextDatum(ConflictLogDestNames[opts.conflictlogdest]);
@@ -2559,9 +2666,11 @@ construct_subserver_conninfo(Oid subserver, Oid subowner, char **err)
  * Drop subscription's conflict log table
  *
  * The conflict log table is registered as an internal dependency of the
- * subscription. This function removes the dependency by performing a
- * cascading deletion on the subscription object, which in turn drops the
- * associated conflict log table.
+ * subscription, so it can't be dropped on its own.
+ *
+ * is_drop_sub indicates that the table is dropped through the subscription
+ * object, which keeps the subscription itself. Otherwise, it removes the
+ * internal dependency and drops the table directly.
  *
  * This is used to clean up conflict log tables that are no longer required,
  * preventing accumulation of stale or orphaned relations.
@@ -2571,7 +2680,8 @@ construct_subserver_conninfo(Oid subserver, Oid subowner, char **err)
  * mechanism.
  */
 static void
-drop_sub_conflict_log_table(Oid subid, char *subname, Oid subconflictlogrelid)
+drop_sub_conflict_log_table(Oid subid, char *subname, Oid subconflictlogrelid,
+							DropBehavior behavior, bool is_drop_sub)
 {
 	/* Drop any dependent conflict log table */
 	if (OidIsValid(subconflictlogrelid))
@@ -2584,14 +2694,39 @@ drop_sub_conflict_log_table(Oid subid, char *subname, Oid subconflictlogrelid)
 			elog(ERROR, "cache lookup failed for relation %u",
 				 subconflictlogrelid);
 
-		/*
-		 * By using PERFORM_DELETION_SKIP_ORIGINAL, we ensure that only the
-		 * conflict log table is deleted while the subscription remains.
-		 */
-		ObjectAddressSet(object, SubscriptionRelationId, subid);
-		performDeletion(&object, DROP_CASCADE,
-						PERFORM_DELETION_INTERNAL |
-						PERFORM_DELETION_SKIP_ORIGINAL);
+		if (is_drop_sub)
+		{
+			/*
+			 * The subscription is being dropped, so drop the table through it
+			 * as its internal part.
+			 *
+			 * By using PERFORM_DELETION_SKIP_ORIGINAL, we ensure that only
+			 * the conflict log table is deleted while the subscription
+			 * remains.
+			 */
+			ObjectAddressSet(object, SubscriptionRelationId, subid);
+			performDeletion(&object, behavior,
+							PERFORM_DELETION_INTERNAL |
+							PERFORM_DELETION_SKIP_ORIGINAL);
+		}
+		else
+		{
+			/*
+			 * The subscription stays, so drop only the table, and a RESTRICT
+			 * failure names the table rather than the subscription. Remove
+			 * the internal dependency first, or the table can't be dropped
+			 * without the subscription.
+			 */
+			deleteDependencyRecordsForSpecific(RelationRelationId,
+											   subconflictlogrelid,
+											   DEPENDENCY_INTERNAL,
+											   SubscriptionRelationId,
+											   subid);
+			CommandCounterIncrement();
+
+			ObjectAddressSet(object, RelationRelationId, subconflictlogrelid);
+			performDeletion(&object, behavior, PERFORM_DELETION_INTERNAL);
+		}
 
 		ereport(NOTICE,
 				errmsg("dropped conflict log table \"%s\" for subscription \"%s\"",
@@ -2613,6 +2748,7 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	Oid			subowner;
 	Oid			subserver;
 	Oid			subconflictlogrelid;
+	char		subtwophasestate;
 	char	   *subconninfo = NULL;
 	Datum		datum;
 	bool		isnull;
@@ -2666,6 +2802,7 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	subowner = form->subowner;
 	subserver = form->subserver;
 	subconflictlogrelid = form->subconflictlogrelid;
+	subtwophasestate = form->subtwophasestate;
 	must_use_password = !superuser_arg(subowner) && form->subpasswordrequired;
 
 	/* must be owner */
@@ -2743,6 +2880,35 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	list_free(subworkers);
 
 	/*
+	 * Disallow dropping a subscription that has a conflict log table while it
+	 * has a prepared transaction, as we cannot tell whether that transaction
+	 * holds a lock on the table. If it does, dropping the table would wait
+	 * for the lock, but only an apply worker can finish the prepared
+	 * transaction and none can run while we hold the subscription lock. The
+	 * lock manager cannot detect this wait cycle, so the DROP would hang
+	 * until canceled or until the prepared transaction is resolved manually.
+	 */
+	if (OidIsValid(subconflictlogrelid) &&
+		subtwophasestate != LOGICALREP_TWOPHASE_STATE_DISABLED &&
+		LookupGXactBySubid(subid))
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("cannot drop subscription \"%s\" when prepared transactions exist",
+					   subname),
+				errdetail("A prepared transaction of the subscription may hold a lock on the subscription's conflict log table."),
+				errhint("Resolve these transactions and try again."));
+
+	/*
+	 * Drop the conflict log table. This waits for any lock on the table, so
+	 * do it only after the workers are stopped and prepared transactions are
+	 * ruled out above. With RESTRICT it fails if other objects depend on the
+	 * table, so do it before the non-transactional cleanup of origins and the
+	 * slot below.
+	 */
+	drop_sub_conflict_log_table(subid, subname, subconflictlogrelid,
+								stmt->behavior, true);
+
+	/*
 	 * Remove the no-longer-useful entry in the launcher's table of apply
 	 * worker start times.
 	 *
@@ -2782,9 +2948,6 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 										   sizeof(originname));
 		replorigin_drop_by_name(originname, true, false);
 	}
-
-	/* Drop subscription's conflict log table */
-	drop_sub_conflict_log_table(subid, subname, subconflictlogrelid);
 
 	/* Clean up dependencies */
 	deleteDependencyRecordsFor(SubscriptionRelationId, subid, false);
@@ -2970,6 +3133,7 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 {
 	Form_pg_subscription form;
 	AclResult	aclresult;
+	HeapTuple	curtup = tup;
 
 	form = (Form_pg_subscription) GETSTRUCT(tup);
 
@@ -3020,13 +3184,34 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 	if (OidIsValid(form->subserver))
 		GetUserMappingExtended(newOwnerId, form->subserver, WARNING);
 
-	form->subowner = newOwnerId;
-	CatalogTupleUpdate(rel, &tup->t_self, tup);
-
-	/* Update owner of the conflict log table if it exists. */
+	/*
+	 * Update owner of the conflict log table first, if it exists, before
+	 * updating the subscription's row. Changing its owner can wait for a
+	 * prepared transaction of this subscription that holds a lock on it. If
+	 * we had already updated the row, the apply worker could wait for us when
+	 * it updates the row itself, e.g. to disable the subscription after an
+	 * error, while we wait for the prepared transaction to be resolved by the
+	 * apply worker.
+	 */
 	if (OidIsValid(form->subconflictlogrelid))
+	{
+		Oid			subid = form->oid;
+
 		ATExecChangeOwner(form->subconflictlogrelid, newOwnerId, true,
 						  AccessExclusiveLock);
+
+		/*
+		 * The row may have been updated while we waited for the lock, so
+		 * update its current version.
+		 */
+		curtup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
+		if (!HeapTupleIsValid(curtup))
+			elog(ERROR, "cache lookup failed for subscription %u", subid);
+		form = (Form_pg_subscription) GETSTRUCT(curtup);
+	}
+
+	form->subowner = newOwnerId;
+	CatalogTupleUpdate(rel, &curtup->t_self, curtup);
 
 	/* Update owner dependency reference */
 	changeDependencyOnOwner(SubscriptionRelationId,
@@ -3039,6 +3224,9 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 	/* Wake up related background processes to handle this change quickly. */
 	ApplyLauncherWakeupAtCommit();
 	LogicalRepWorkersWakeupAtCommit(form->oid);
+
+	if (curtup != tup)
+		heap_freetuple(curtup);
 }
 
 /*

@@ -1432,6 +1432,17 @@ MERGE INTO pa_target t
     UPDATE SET tid = tid - 1;
 ROLLBACK;
 
+-- bug #19802: UPDATE of partition with SubPlan in targetlist
+BEGIN;
+MERGE INTO pa_target t
+  USING (SELECT true AS c OFFSET 0) s ON t.tid IS NULL
+  WHEN MATCHED THEN
+    UPDATE SET val = (SELECT NULL WHERE s.c)
+  WHEN NOT MATCHED THEN
+    INSERT VALUES (1, 0, 'subplan test');
+SELECT * FROM pa_target WHERE val = 'subplan test';
+ROLLBACK;
+
 DROP TABLE pa_source;
 DROP TABLE pa_target CASCADE;
 
@@ -1771,6 +1782,38 @@ WHEN NOT MATCHED THEN INSERT
    VALUES (city_id - 1, logdate, 25, 200)
 RETURNING merge_action(), m.*;
 
+-- Test WCO/RETURNING list initialization from child with extra columns
+ALTER TABLE measurement_y2007m01 ADD COLUMN extra integer;
+
+BEGIN;
+SET LOCAL constraint_exclusion = on;
+MERGE INTO measurement m
+ USING (VALUES (1, '2007-01-19'::date)) nm(city_id, logdate) ON
+      (m.city_id = nm.city_id AND m.logdate = nm.logdate)
+WHEN NOT MATCHED THEN INSERT
+     (city_id, logdate, peaktemp, unitsales)
+   VALUES (0, nm.logdate, 25, 100); -- ok
+
+MERGE INTO measurement m
+ USING (VALUES (1, '2007-01-19'::date)) nm(city_id, logdate) ON
+      (m.city_id = nm.city_id AND m.logdate = nm.logdate)
+WHEN NOT MATCHED THEN INSERT
+     (city_id, logdate, peaktemp, unitsales)
+   VALUES (0, nm.logdate, NULL, 100); -- should fail
+ROLLBACK;
+
+BEGIN;
+SET LOCAL constraint_exclusion = on;
+ALTER TABLE measurement DISABLE ROW LEVEL SECURITY;
+MERGE INTO measurement m
+ USING (VALUES (1, '2007-01-19'::date)) nm(city_id, logdate) ON
+      (m.city_id = nm.city_id AND m.logdate = nm.logdate)
+WHEN NOT MATCHED THEN INSERT
+     (city_id, logdate, peaktemp, unitsales)
+   VALUES (0, nm.logdate, 25, 100)
+RETURNING m.city_id, m.peaktemp, m;
+ROLLBACK;
+
 DROP TABLE measurement, new_measurement CASCADE;
 DROP FUNCTION measurement_insert_trigger();
 
@@ -1803,15 +1846,62 @@ CREATE VIEW bug18634v AS
 CREATE TABLE bug18634s (a int, b int, c text);
 INSERT INTO bug18634s VALUES (1, 2, 'src1');
 
+BEGIN;
 MERGE INTO bug18634v t USING bug18634s s ON s.a = t.a
   WHEN MATCHED THEN UPDATE SET b = s.b
   WHEN NOT MATCHED BY SOURCE THEN DELETE
   RETURNING merge_action(), s.c, t.*;
 
 SELECT * FROM bug18634t;
+ROLLBACK;
+
+-- as above, but with a join as the source
+CREATE TABLE bug18634s2 (a int, b int, c text NOT NULL);
+INSERT INTO bug18634s2 VALUES (1, 2, 'src2');
+
+BEGIN;
+MERGE INTO bug18634t t
+  USING (bug18634s s JOIN bug18634s2 s2 ON s.a = s2.a) ON s.a = t.a
+  WHEN MATCHED THEN UPDATE SET b = s.b
+  WHEN NOT MATCHED BY SOURCE THEN DELETE
+  RETURNING merge_action(), s.c, s2.c AS c2,
+            s.c IS NULL AS c_null, s2.c IS NULL c2_null, t.*;
+
+SELECT * FROM bug18634t;
+ROLLBACK;
+
+MERGE INTO bug18634v t
+  USING (bug18634s s JOIN bug18634s2 s2 ON s.a = s2.a) ON s.a = t.a
+  WHEN MATCHED THEN UPDATE SET b = s.b
+  WHEN NOT MATCHED BY SOURCE THEN DELETE
+  RETURNING merge_action(), s.c, s2.c AS c2,
+            s.c IS NULL AS c_null, s2.c IS NULL c2_null, t.*;
+
+SELECT * FROM bug18634t;
 
 DROP TABLE bug18634t CASCADE;
-DROP TABLE bug18634s;
+DROP TABLE bug18634s, bug18634s2;
+
+-- Test nullingrels for target Vars above the right join generated for MERGE
+-- into a trigger-updatable view with a join source.
+CREATE TABLE src (a int, b int);
+CREATE TABLE tgt (a int, b int);
+CREATE VIEW tgt_v AS SELECT * FROM tgt;
+
+CREATE FUNCTION tgt_v_ins_fn() RETURNS trigger
+  LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$;
+
+CREATE TRIGGER tgt_v_ins_trig INSTEAD OF INSERT ON tgt_v
+  FOR EACH ROW EXECUTE FUNCTION tgt_v_ins_fn();
+
+MERGE INTO tgt_v t
+  USING (src s JOIN src s2 ON s2.b = s.b) ON t.b = s.b AND t.b = 0
+  WHEN MATCHED AND t.b = 0 THEN DO NOTHING
+  WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b);
+
+DROP VIEW tgt_v;
+DROP FUNCTION tgt_v_ins_fn();
+DROP TABLE src, tgt;
 
 -- prepare
 
@@ -1832,6 +1922,41 @@ ON n.oid = c.relnamespace
 WHEN MATCHED AND c.oid = 'pg_depend'::regclass THEN
 	UPDATE SET reltuples = reltuples - 1
 RETURNING c.oid;
+
+-- Check OLD and NEW virtual columns in MERGE RETURNING
+CREATE TABLE merge_virtual (id int PRIMARY KEY, a int,
+  g int GENERATED ALWAYS AS (coalesce(a, 999)) VIRTUAL,
+  c int GENERATED ALWAYS AS (42) VIRTUAL);
+INSERT INTO merge_virtual (id, a) VALUES (1, 10), (2, 20), (3, 30), (4, 40);
+
+BEGIN;
+WITH m AS (
+  MERGE INTO merge_virtual t
+    USING (VALUES (1, 100), (2, 200), (5, 500)) AS s(id, a) ON t.id = s.id
+    WHEN MATCHED AND s.id = 1 THEN UPDATE SET a = s.a
+    WHEN MATCHED AND t.c = 42 THEN DELETE
+    WHEN NOT MATCHED BY TARGET THEN INSERT (id, a) VALUES (s.id, s.a)
+    RETURNING WITH (OLD AS o, NEW AS n)
+              coalesce(n.id, o.id) AS id, merge_action() AS action,
+              o.g AS old_g, n.g AS new_g, o.c AS old_c, n.c AS new_c, o, n
+)
+SELECT * FROM m ORDER BY id;
+ROLLBACK;
+
+WITH m AS (
+  MERGE INTO merge_virtual t
+    USING (VALUES (1, 100), (2, 200), (5, 500)) AS s(id, a) ON t.id = s.id
+    WHEN MATCHED AND s.id = 1 THEN UPDATE SET a = s.a
+    WHEN MATCHED AND t.c = 42 THEN DELETE
+    WHEN NOT MATCHED BY TARGET THEN INSERT (id, a) VALUES (s.id, s.a)
+    WHEN NOT MATCHED BY SOURCE AND t.g = 30 THEN UPDATE SET a = t.c + t.g
+    WHEN NOT MATCHED BY SOURCE AND t.c = 42 THEN DELETE
+    RETURNING WITH (OLD AS o, NEW AS n)
+              coalesce(n.id, o.id) AS id, merge_action() AS action,
+              o.g AS old_g, n.g AS new_g, o.c AS old_c, n.c AS new_c, o, n
+)
+SELECT * FROM m ORDER BY id;
+DROP TABLE merge_virtual;
 
 DROP TABLE target, target2;
 DROP TABLE source, source2;
